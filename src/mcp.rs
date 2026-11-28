@@ -164,6 +164,10 @@ fn call_tool(name: &str, args: &Json, session: &str, call: Call) -> (bool, Strin
             return (false, r.unwrap_or_else(|_| format!("{NOT_RUNNING}; go ahead")));
         }
         "read" => locate(call, &path).and_then(|(root, rel)| {
+            // locate canonicalizes, so check the asked path itself: never follow a link
+            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(format!("{path} is a symlink: read does not follow links"));
+            }
             let p = root.join(&rel);
             let m = std::fs::metadata(&p);
             if rel.is_empty() || m.as_ref().is_ok_and(|m| m.is_dir()) {
@@ -279,6 +283,9 @@ pub fn run() -> i32 {
     let _ = call(&["release", &session]);
     0
 }
+
+#[cfg(test)]
+mod symlink_tests;
 
 #[cfg(test)]
 mod tests {
