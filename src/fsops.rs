@@ -17,6 +17,44 @@ use std::path::{Path, PathBuf};
 pub const MAX_FILE: u64 = 50 * 1024 * 1024;
 pub const TMP_PREFIX: &str = ".hilo-tmp-";
 
+fn tmp_name() -> String {
+    format!("{TMP_PREFIX}{}", hex(&random::<8>()))
+}
+
+/// A symlink travels as a "file" whose content is this prefix plus its target.
+const LINK_MAGIC: &[u8; 14] = b"\0hilo-symlink\0";
+
+pub fn link_payload(target: &str) -> Vec<u8> {
+    [&LINK_MAGIC[..], target.as_bytes()].concat()
+}
+
+pub fn parse_link(data: &[u8]) -> Option<&str> {
+    std::str::from_utf8(data.strip_prefix(&LINK_MAGIC[..])?).ok()
+}
+
+/// A link at `rel` to `target` stays inside the root and out of `.git` and `.hilo`, judged on the
+/// text alone: `..` can't climb above the root, and a link to the root itself is refused.
+pub fn link_ok(rel: &str, target: &str) -> bool {
+    if !valid_path(rel) || target.is_empty() || target.len() > 4096 || target.contains(['\0', '\\']) || target.starts_with('/') {
+        return false;
+    }
+    let mut stack: Vec<&str> = rel.split('/').collect();
+    stack.pop();
+    for c in target.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                if stack.pop().is_none() {
+                    return false;
+                }
+            }
+            c if is_dotgit(c) || c.eq_ignore_ascii_case(".hilo") || (cfg!(windows) && !win_ok(c)) => return false,
+            c => stack.push(c),
+        }
+    }
+    !stack.is_empty()
+}
+
 /// Characters HFS+/APFS ignore when comparing names (same set git checks).
 fn ignorable(c: char) -> bool {
     matches!(c as u32, 0x200c..=0x200f | 0x202a..=0x202e | 0x206a..=0x206f | 0xfeff)
@@ -136,6 +174,7 @@ mod c {
     pub const O_EXCL: i32 = 0x800;
     pub const O_DIRECTORY: i32 = 0x100000;
     pub const O_CLOEXEC: i32 = 0x1000000;
+    pub const ELOOP: i32 = 62;
     pub type Mode = u16;
 }
 #[cfg(target_os = "linux")]
@@ -145,6 +184,7 @@ mod c {
     pub const O_NONBLOCK: i32 = 0x800;
     pub const O_EXCL: i32 = 0x80;
     pub const O_CLOEXEC: i32 = 0x80000;
+    pub const ELOOP: i32 = 40;
     #[cfg(target_arch = "aarch64")]
     pub const O_DIRECTORY: i32 = 0x4000;
     #[cfg(target_arch = "aarch64")]
@@ -162,6 +202,7 @@ extern "C" {
     fn mkdirat(fd: c_int, path: *const c_char, mode: c::Mode) -> c_int;
     fn renameat(from_fd: c_int, from: *const c_char, to_fd: c_int, to: *const c_char) -> c_int;
     fn unlinkat(fd: c_int, path: *const c_char, flags: c_int) -> c_int;
+    fn symlinkat(target: *const c_char, fd: c_int, path: *const c_char) -> c_int;
 }
 
 #[cfg(unix)]
@@ -235,23 +276,43 @@ pub fn stamp(m: &std::fs::Metadata) -> Stamp {
     (m.mtime(), m.mtime_nsec(), m.size(), m.ino())
 }
 
-/// The regular file at `rel`, without following a symlink anywhere on the way. None: no regular file there.
+/// The regular file at `rel`, or the payload of a symlink there, never following a symlink on the way.
+/// None: neither is there (nothing, a directory, a FIFO).
 #[cfg(unix)]
 pub fn read(root: &Path, rel: &str) -> io::Result<Option<Vec<u8>>> {
     let (dir, at, name) = match open_parent(root, rel, false) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         r => r?,
     };
-    if !std::fs::symlink_metadata(at.join(&name)).is_ok_and(|m| m.is_file()) {
-        return Ok(None);
+    let p = at.join(&name);
+    // a rename may swap a file for a link (or back) between two looks: look again (bounded, never spins)
+    for _ in 0..1000 {
+        // O_NONBLOCK: a FIFO there must not hang the daemon
+        let mut f = match open_at(&dir, &name, c::O_NONBLOCK, 0) {
+            Ok(fd) => File::from(fd),
+            Err(e) if e.raw_os_error() == Some(c::ELOOP) => match read_link(&p) {
+                Err(e) if matches!(e.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::NotFound) => continue,
+                r => return r.map(Some),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) => return Err(e),
+            Err(_) => return Ok(None), // a socket or the like
+        };
+        if !f.metadata()?.is_file() {
+            return Ok(None);
+        }
+        let mut d = vec![];
+        f.read_to_end(&mut d)?;
+        return Ok(Some(d));
     }
-    let mut f = File::from(open_at(&dir, &name, c::O_NONBLOCK, 0)?);
-    if !f.metadata()?.is_file() {
-        return Ok(None);
-    }
-    let mut d = vec![];
-    f.read_to_end(&mut d)?;
-    Ok(Some(d))
+    Err(io::Error::new(io::ErrorKind::Interrupted, "kept changing while read"))
+}
+
+/// The payload of the symlink at `p` (Windows' `\` read back as `/`).
+fn read_link(p: &Path) -> io::Result<Vec<u8>> {
+    let t = std::fs::read_link(p)?;
+    let t = t.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "symlink target is not UTF-8"))?;
+    Ok(link_payload(&if cfg!(windows) { t.replace('\\', "/") } else { t.to_string() }))
 }
 
 pub fn write(root: &Path, rel: &str, data: Option<&[u8]>) -> io::Result<Option<Stamp>> {
@@ -282,19 +343,8 @@ pub fn write_mode(root: &Path, rel: &str, data: Option<&[u8]>, new_mode: u32) ->
     }
     let (dir, at, name) = open_parent(root, rel, true)?;
     case_twin(&at, &name)?;
-    // O_NONBLOCK: a FIFO there must not hang the daemon
-    let mode = match open_at(&dir, &name, c::O_NONBLOCK, 0) {
-        Ok(fd) => {
-            let m = File::from(fd).metadata()?;
-            if !m.is_file() {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "target is not a regular file"));
-            }
-            m.permissions().mode() & 0o777
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => new_mode & 0o777,
-        Err(e) => return Err(e), // ELOOP: target is a symlink
-    };
-    let tmp = format!("{TMP_PREFIX}{}", hex(&random::<8>()));
+    let mode = file_mode(&dir, &name)?.unwrap_or(new_mode & 0o777);
+    let tmp = tmp_name();
     let mut f = File::from(open_at(&dir, &tmp, c::O_WRONLY | c::O_CREAT | c::O_EXCL, 0o600)?);
     let res = (|| {
         f.write_all(data)?;
@@ -306,6 +356,44 @@ pub fn write_mode(root: &Path, rel: &str, data: Option<&[u8]>, new_mode: u32) ->
     })();
     if res.is_err() {
         let t = cstr(&tmp)?;
+        unsafe { unlinkat(dir.as_raw_fd(), t.as_ptr(), 0) };
+    }
+    res
+}
+
+/// The mode of the regular file at `name`; None if nothing or a symlink is there (rename replaces
+/// either). Anything else (directory, FIFO) is an error, so it stays.
+#[cfg(unix)]
+fn file_mode(dir: &OwnedFd, name: &str) -> io::Result<Option<u32>> {
+    // O_NONBLOCK: a FIFO there must not hang the daemon
+    match open_at(dir, name, c::O_NONBLOCK, 0) {
+        Ok(fd) => {
+            let m = File::from(fd).metadata()?;
+            if !m.is_file() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "target is not a regular file"));
+            }
+            Ok(Some(m.permissions().mode() & 0o777))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(c::ELOOP) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Atomic symlink write (symlinkat to a temp name + renameat) over nothing, a file or a symlink.
+#[cfg(unix)]
+pub fn write_link(root: &Path, rel: &str, target: &str) -> io::Result<Option<Stamp>> {
+    if !link_ok(rel, target) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "unsafe symlink"));
+    }
+    let (dir, at, name) = open_parent(root, rel, true)?;
+    case_twin(&at, &name)?;
+    file_mode(&dir, &name)?;
+    let tmp = tmp_name();
+    let (tg, t, n) = (cstr(target)?, cstr(&tmp)?, cstr(&name)?);
+    check(unsafe { symlinkat(tg.as_ptr(), dir.as_raw_fd(), t.as_ptr()) })?;
+    let res = check(unsafe { renameat(dir.as_raw_fd(), t.as_ptr(), dir.as_raw_fd(), n.as_ptr()) })
+        .and_then(|_| Ok(Some(stamp(&std::fs::symlink_metadata(at.join(&name))?))));
+    if res.is_err() {
         unsafe { unlinkat(dir.as_raw_fd(), t.as_ptr(), 0) };
     }
     res
@@ -331,10 +419,11 @@ pub fn read(root: &Path, rel: &str) -> io::Result<Option<Vec<u8>>> {
         r => r?,
     };
     let p = dir.join(name);
-    if !std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) {
-        return Ok(None);
+    match std::fs::symlink_metadata(&p) {
+        Ok(m) if m.is_symlink() => read_link(&p).map(Some),
+        Ok(m) if m.is_file() => std::fs::read(p).map(Some),
+        _ => Ok(None),
     }
-    std::fs::read(p).map(Some)
 }
 
 #[cfg(windows)]
@@ -374,7 +463,13 @@ pub fn write_mode(root: &Path, rel: &str, data: Option<&[u8]>, _new_mode: u32) -
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             r => r?,
         };
-        return match std::fs::remove_file(at.join(name)) {
+        let p = at.join(name);
+        let res = match std::fs::remove_file(&p) {
+            // a link to a directory goes with remove_dir; a real directory stays (symlink_metadata says dir)
+            Err(e) if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_symlink()) => std::fs::remove_dir(&p).map_err(|_| e),
+            r => r,
+        };
+        return match res {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             r => r.map(|_| None),
         };
@@ -385,12 +480,8 @@ pub fn write_mode(root: &Path, rel: &str, data: Option<&[u8]>, _new_mode: u32) -
     let (at, name) = open_parent(root, rel, true)?;
     case_twin(&at, &name)?;
     let target = at.join(&name);
-    match std::fs::symlink_metadata(&target) {
-        Ok(m) if !m.is_file() => return Err(io::Error::new(io::ErrorKind::InvalidInput, "target is not a regular file")),
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => {}
-    }
-    let tmp = at.join(format!("{TMP_PREFIX}{}", hex(&random::<8>())));
+    replaceable(&target)?;
+    let tmp = at.join(tmp_name());
     let res = (|| {
         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         f.write_all(data)?;
@@ -400,6 +491,40 @@ pub fn write_mode(root: &Path, rel: &str, data: Option<&[u8]>, _new_mode: u32) -
     })();
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Nothing, a file or a symlink at `p`: a rename may replace it. Anything else stays.
+#[cfg(windows)]
+fn replaceable(p: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(p) {
+        Ok(m) if !m.is_file() && !m.is_symlink() => Err(io::Error::new(io::ErrorKind::InvalidInput, "target is not a regular file")),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Windows: `symlink_dir` when the target is a directory now, else `symlink_file`; temp + rename.
+#[cfg(windows)]
+pub fn write_link(root: &Path, rel: &str, target: &str) -> io::Result<Option<Stamp>> {
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+    if !link_ok(rel, target) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "unsafe symlink"));
+    }
+    let (at, name) = open_parent(root, rel, true)?;
+    case_twin(&at, &name)?;
+    let dest = at.join(&name);
+    replaceable(&dest)?;
+    let tmp = at.join(tmp_name());
+    let t = target.replace('/', "\\");
+    let res = (|| {
+        if at.join(&t).is_dir() { symlink_dir(&t, &tmp) } else { symlink_file(&t, &tmp) }?;
+        std::fs::rename(&tmp, &dest)?;
+        Ok(Some(stamp(&std::fs::symlink_metadata(&dest)?)))
+    })();
+    if res.is_err() && std::fs::remove_file(&tmp).is_err() {
+        let _ = std::fs::remove_dir(&tmp);
     }
     res
 }
@@ -466,7 +591,8 @@ mod tests {
         assert!(write(&root, "evil/x.txt", Some(b"pwn")).is_err());
         assert!(!outside.join("x.txt").exists());
         std::os::unix::fs::symlink(outside.join("t"), root.join("link")).unwrap();
-        assert!(write(&root, "link", Some(b"pwn")).is_err());
+        write(&root, "link", Some(b"pwn")).unwrap(); // replaces the link, never writes through it
+        assert!(!outside.join("t").exists());
         write(&root, "A/b/c.txt", Some(b"x")).unwrap_err(); // case twin of "a"
         std::fs::set_permissions(root.join("a/b/c.txt"), std::fs::Permissions::from_mode(0o755)).unwrap();
         write(&root, "a/b/c.txt", Some(b"v2")).unwrap();
@@ -482,4 +608,54 @@ mod tests {
         assert!(write(&root, "p", Some(b"x")).is_err());
         std::fs::remove_dir_all(&base).unwrap();
     }
+
+    #[test]
+    #[cfg(unix)]
+    fn links() {
+        assert_eq!(parse_link(&link_payload("a/b")), Some("a/b"));
+        assert_eq!(parse_link(b"hola"), None);
+        for (r, t) in [("CLAUDE.md", "AGENTS.md"), ("a/b", "../docs/x.md"), ("l", "sub/dir"), ("a/l", ".")] {
+            assert!(link_ok(r, t), "{r} {t}");
+        }
+        for (r, t) in [("l", "/etc/passwd"), ("a", "../../fuera"), ("a/l", ".."), ("l", "a/../../x"), ("l", "x/.GIT/hooks"), ("l", ".hilo/key"), ("l", "a\\b"), ("../l", "a")] {
+            assert!(!link_ok(r, t), "{r} {t}");
+        }
+        let root = std::env::temp_dir().join(format!("hilo-ln-{}", hex(&random::<4>())));
+        std::fs::create_dir_all(root.join("d")).unwrap();
+        let st = write_link(&root, "x/l", "../d").unwrap().unwrap(); // nothing -> link
+        assert_eq!(st, stamp(&std::fs::symlink_metadata(root.join("x/l")).unwrap()));
+        write_link(&root, "x/l", "gone").unwrap(); // link -> link
+        assert_eq!(read(&root, "x/l").unwrap(), Some(link_payload("gone")));
+        write(&root, "x/l", Some(b"f")).unwrap(); // link -> file
+        assert!(std::fs::symlink_metadata(root.join("x/l")).unwrap().is_file() && !root.join("x/gone").exists());
+        write_link(&root, "x/l", "../d").unwrap(); // file -> link
+        assert!(write(&root, "x/l/y", Some(b"pwn")).is_err() && !root.join("d/y").exists());
+        assert!(write_link(&root, "d", "x").is_err()); // a directory stays
+        write(&root, "x/l", None).unwrap();
+        assert!(root.join("d").is_dir() && std::fs::read_dir(root.join("x")).unwrap().next().is_none());
+        // a reader never sees nothing (nor an error) while file and link replace each other
+        write(&root, "x/l", Some(b"f")).unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for _ in 0..300 {
+                    write_link(&root, "x/l", "../d").unwrap();
+                    write(&root, "x/l", Some(b"f")).unwrap();
+                }
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+            // bounded: a panicking writer must fail the test, not hang it
+            for _ in 0..100_000 {
+                let d = read(&root, "x/l").unwrap();
+                assert!(d.as_deref() == Some(b"f") || d == Some(link_payload("../d")), "{d:?}");
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+            }
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }
+
+#[cfg(test)]
+mod symlink_tests;
