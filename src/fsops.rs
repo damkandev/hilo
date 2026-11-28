@@ -133,6 +133,7 @@ pub fn runs_code(p: &str) -> bool {
     let first = p.split('/').next().unwrap_or(p);
     [".claude", ".vscode", ".husky"].contains(&first)
         || p.starts_with(".github/workflows/")
+        || [".github", ".github/workflows"].contains(&p) // a symlink there redirects every workflow
         || [".mcp.json", ".envrc", "Makefile", "package.json", "CLAUDE.md", "AGENTS.md"].contains(&name)
 }
 

@@ -164,6 +164,15 @@ impl Scanner {
         }
     }
 
+    /// Not synced, and not a deletion either (it is still there): forgotten until it changes.
+    fn skip(&mut self, rel: &str, seen: &mut HashSet<String>, why: &str) {
+        seen.remove(rel);
+        if self.files.remove(rel).is_some() {
+            self.dirty_index = true;
+        }
+        self.warn(rel, why);
+    }
+
     /// Drives: a directory holding a repo is skipped (that repo syncs on its own, if added).
     fn nested(&mut self, rel: &str) -> bool {
         let yes = self.drive.is_some() && std::fs::symlink_metadata(self.root.join(rel).join(".git")).is_ok();
@@ -225,6 +234,10 @@ impl Scanner {
         let ancestors_ok = (|| -> io::Result<bool> {
             let parts: Vec<&str> = prefix.split('/').collect();
             for i in 1..parts.len() {
+                // under a symlink to a directory: only the link travels
+                if std::fs::symlink_metadata(self.root.join(parts[..i].join("/"))).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Ok(false);
+                }
                 if self.nested(&parts[..i].join("/")) || self.is_ignored(&format!("{}/", parts[..i].join("/")))? {
                     return Ok(false);
                 }
@@ -319,10 +332,14 @@ impl Scanner {
     }
 
     fn look(&mut self, rel: &str, m: &std::fs::Metadata, out: &mut Changes, seen: &mut HashSet<String>, rules_changed: &mut bool) -> io::Result<()> {
-        if !m.is_file() || m.file_type().is_symlink() {
-            return Ok(()); // ponytail: symlinks don't sync in v1
+        let link = m.file_type().is_symlink();
+        if !m.is_file() && !link {
+            return Ok(());
         }
         let name = rel.rsplit('/').next().unwrap_or(rel);
+        if link && is_env_name(name) {
+            return Ok(()); // envs travel through the vault, never as links
+        }
         let st = fsops::stamp(m);
         if is_env_name(name) && self.drive.is_some() {
             self.warn(rel, "env files never sync from a drive");
@@ -358,9 +375,23 @@ impl Scanner {
             return Ok(());
         }
         let p = self.root.join(rel);
-        let Ok(data) = std::fs::read(&p) else { return Ok(()) };
+        let data = if link {
+            let Ok(t) = std::fs::read_link(&p) else { return Ok(()) };
+            let t = t.to_str().map(|t| if cfg!(windows) { t.replace('\\', "/") } else { t.to_string() });
+            match t {
+                Some(t) if fsops::link_ok(rel, &t) => fsops::link_payload(&t),
+                t => return Ok(self.skip(rel, seen, if t.is_some() { "symlink target is absolute or leaves the folder" } else { "symlink target is not UTF-8" })),
+            }
+        } else {
+            let Ok(data) = std::fs::read(&p) else { return Ok(()) };
+            data
+        };
         if std::fs::symlink_metadata(&p).map(|m| fsops::stamp(&m)).ok() != Some(st) {
             seen.remove(rel); // written while we read: next round
+            return Ok(());
+        }
+        if !link && data.starts_with(&fsops::link_payload("")) {
+            self.skip(rel, seen, "starts like a hilo symlink record");
             return Ok(());
         }
         if has_secret(&data) {
@@ -380,6 +411,9 @@ impl Scanner {
 }
 
 #[cfg(test)]
+mod symlink_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -391,6 +425,36 @@ mod tests {
     fn check(s: &mut Scanner, rels: &[String]) -> io::Result<Changes> {
         let mut c = Changes::default();
         s.check(rels, &mut c).map(|_| c)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_sync_as_records() {
+        use std::os::unix::fs::symlink;
+        let d = crate::git::tests::temp_repo();
+        let mut s = Scanner { root: d.clone(), ignore: None, ignored: HashMap::new(), files: HashMap::new(), env: HashMap::new(), gitignores: HashMap::new(), warned: HashSet::new(), keyed: HashMap::new(), dirty_index: false, drive: None, root_id: None, home: PathBuf::from("/nonexistent") };
+        scan(&mut s).unwrap();
+        std::fs::create_dir(d.join("dir")).unwrap();
+        std::fs::write(d.join("dir/x"), "x").unwrap();
+        scan(&mut s).unwrap();
+        symlink("AGENTS.md", d.join("CLAUDE.md")).unwrap();
+        symlink("dir", d.join("ld")).unwrap();
+        symlink("/etc/passwd", d.join("abs")).unwrap();
+        std::fs::write(d.join("fake"), fsops::link_payload("a")).unwrap();
+        let mut c = scan(&mut s).unwrap();
+        c.files.sort();
+        assert_eq!(c.files, vec![("CLAUDE.md".into(), Some(fsops::link_payload("AGENTS.md"))), ("ld".into(), Some(fsops::link_payload("dir")))]);
+        assert!(!c.dirs.contains(&"ld".to_string()));
+        assert!(s.warned.contains("abs") && s.warned.contains("fake") && !s.files.contains_key("abs"));
+        assert!(scan(&mut s).unwrap().files.is_empty());
+        // only the link travels, also when a watcher names a path under it
+        assert!(check(&mut s, &["ld/x".into()]).unwrap().files.is_empty());
+        // a synced link turned unsafe: neither a change nor a deletion
+        std::fs::remove_file(d.join("ld")).unwrap();
+        symlink("../out", d.join("ld")).unwrap();
+        assert!(scan(&mut s).unwrap().files.is_empty());
+        std::fs::remove_file(d.join("CLAUDE.md")).unwrap();
+        assert_eq!(scan(&mut s).unwrap().files, vec![("CLAUDE.md".into(), None)]);
     }
 
     #[test]
