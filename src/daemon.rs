@@ -1524,7 +1524,7 @@ impl D {
                 let (wi, id, rel) = self.locate(dir).ok_or(format!("{dir} is not in a synced folder"))?;
                 let prefix = if rest == ["--unit"] { "" } else { &rel };
                 let root = self.wts[wi].root.clone();
-                let gone = self.store.deleted(&id, prefix).into_iter().filter(|e| self.store.history(&id, &e.path).iter().any(|v| v.hash != NONE)).filter(|e| !root.join(&e.path).exists());
+                let gone = self.store.deleted(&id, prefix).into_iter().filter(|e| self.store.history(&id, &e.path).iter().any(|v| v.hash != NONE)).filter(|e| root.join(&e.path).symlink_metadata().is_err());
                 if json {
                     let rows = gone.map(|e| Json::obj(vec![("time", Json::n((e.t_ms / 1000) as i64)), ("path", Json::s(&root.join(&e.path).to_string_lossy())), ("origin", Json::s(&e.origin))]));
                     return Ok(Json::Arr(rows.collect()).to_string());
