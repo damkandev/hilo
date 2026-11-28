@@ -166,6 +166,9 @@ fn call_tool(name: &str, args: &Json, session: &str, call: Call) -> (bool, Strin
         "read" => locate(call, &path).and_then(|(root, rel)| {
             // locate canonicalizes, so check the asked path itself: never follow a link
             if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+                // locate resolved the link to its target: the link itself must sit in a synced folder too
+                let dir = Path::new(&path).parent().and_then(Path::to_str).unwrap_or("");
+                locate(call, dir).map_err(|_| format!("{path} is not in a synced folder"))?;
                 return Err(format!("{path} is a symlink: read does not follow links"));
             }
             let p = root.join(&rel);
@@ -383,7 +386,14 @@ mod tests {
         std::os::unix::fs::symlink(root.join("a.txt"), &outside).unwrap();
         let o = outside.display().to_string();
         assert_eq!(read(&o), (true, format!("{o} is not in a synced folder")));
-        let l = call_tool("list", &Json::parse(&format!(r#"{{"path":"{}","depth":2}}"#, root.display())).unwrap(), "s", &fake).1;
+        // ...also when the daemon resolves the link into the unit, as the real one does
+        let resolving = |a: &[&str]| match a {
+            ["locate", p] => fake(&["locate", &std::fs::canonicalize(p).map_or(p.to_string(), |c| c.display().to_string())]),
+            _ => fake(a),
+        };
+        let args = Json::parse(&format!(r#"{{"path":"{o}"}}"#)).unwrap();
+        assert_eq!(call_tool("read", &args, "s", &resolving), (true, format!("{o} is not in a synced folder")));
+        let l =call_tool("list", &Json::parse(&format!(r#"{{"path":"{}","depth":2}}"#, root.display())).unwrap(), "s", &fake).1;
         assert_eq!(l, "a.txt  19 bytes\nd/\ndl@\ngone@\nln@\nout@");
         std::fs::remove_file(&outside).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
