@@ -276,25 +276,36 @@ pub fn stamp(m: &std::fs::Metadata) -> Stamp {
     (m.mtime(), m.mtime_nsec(), m.size(), m.ino())
 }
 
-/// The regular file at `rel`, without following a symlink anywhere on the way. None: no regular file there.
+/// The regular file at `rel`, or the payload of a symlink there, never following a symlink on the way.
+/// None: neither is there (nothing, a directory, a FIFO).
 #[cfg(unix)]
 pub fn read(root: &Path, rel: &str) -> io::Result<Option<Vec<u8>>> {
     let (dir, at, name) = match open_parent(root, rel, false) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         r => r?,
     };
-    match std::fs::symlink_metadata(at.join(&name)) {
-        Ok(m) if m.is_symlink() => return read_link(&at.join(&name)).map(Some),
-        Ok(m) if m.is_file() => {}
-        _ => return Ok(None),
+    let p = at.join(&name);
+    // a rename may swap a file for a link (or back) between two looks: look again (bounded, never spins)
+    for _ in 0..1000 {
+        // O_NONBLOCK: a FIFO there must not hang the daemon
+        let mut f = match open_at(&dir, &name, c::O_NONBLOCK, 0) {
+            Ok(fd) => File::from(fd),
+            Err(e) if e.raw_os_error() == Some(c::ELOOP) => match read_link(&p) {
+                Err(e) if matches!(e.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::NotFound) => continue,
+                r => return r.map(Some),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) => return Err(e),
+            Err(_) => return Ok(None), // a socket or the like
+        };
+        if !f.metadata()?.is_file() {
+            return Ok(None);
+        }
+        let mut d = vec![];
+        f.read_to_end(&mut d)?;
+        return Ok(Some(d));
     }
-    let mut f = File::from(open_at(&dir, &name, c::O_NONBLOCK, 0)?);
-    if !f.metadata()?.is_file() {
-        return Ok(None);
-    }
-    let mut d = vec![];
-    f.read_to_end(&mut d)?;
-    Ok(Some(d))
+    Err(io::Error::new(io::ErrorKind::Interrupted, "kept changing while read"))
 }
 
 /// The payload of the symlink at `p` (Windows' `\` read back as `/`).
@@ -622,6 +633,26 @@ mod tests {
         assert!(write_link(&root, "d", "x").is_err()); // a directory stays
         write(&root, "x/l", None).unwrap();
         assert!(root.join("d").is_dir() && std::fs::read_dir(root.join("x")).unwrap().next().is_none());
+        // a reader never sees nothing (nor an error) while file and link replace each other
+        write(&root, "x/l", Some(b"f")).unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for _ in 0..300 {
+                    write_link(&root, "x/l", "../d").unwrap();
+                    write(&root, "x/l", Some(b"f")).unwrap();
+                }
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+            // bounded: a panicking writer must fail the test, not hang it
+            for _ in 0..100_000 {
+                let d = read(&root, "x/l").unwrap();
+                assert!(d.as_deref() == Some(b"f") || d == Some(link_payload("../d")), "{d:?}");
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+            }
+        });
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
