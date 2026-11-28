@@ -393,7 +393,7 @@ mod tests {
         };
         let args = Json::parse(&format!(r#"{{"path":"{o}"}}"#)).unwrap();
         assert_eq!(call_tool("read", &args, "s", &resolving), (true, format!("{o} is not in a synced folder")));
-        let l =call_tool("list", &Json::parse(&format!(r#"{{"path":"{}","depth":2}}"#, root.display())).unwrap(), "s", &fake).1;
+        let l = call_tool("list", &Json::parse(&format!(r#"{{"path":"{}","depth":2}}"#, root.display())).unwrap(), "s", &fake).1;
         assert_eq!(l, "a.txt  19 bytes\nd/\ndl@\ngone@\nln@\nout@");
         std::fs::remove_file(&outside).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
