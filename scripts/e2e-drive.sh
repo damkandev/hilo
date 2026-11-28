@@ -238,6 +238,56 @@ echo "$out" | grep -q "hilo add --drive" || fail "the empty folder's message men
 on_a status | grep -q "^folder .*/a/empty " || fail "an empty folder is linked as a folder of repos"
 ok "an empty folder is linked as a folder of repos, with a hint about --drive"
 
+echo "== relative symlinks travel as symlinks"
+# CLAUDE.md runs code: every change to it waits for `hilo approve` on the machine it reaches
+waiting() { run_on "$1" approve | grep -q "$2"; }
+link_is() { [ -L "$1" ] && [ "$(readlink "$1")" = "$2" ]; }
+no_entry() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
+ln -s AGENTS.md "$A/CLAUDE.md" # AGENTS.md is never created: a dangling link travels too
+wait_for "the link waits for approval on devbox" waiting b CLAUDE.md
+on_b approve CLAUDE.md | sed 's/^/     /'
+wait_for "a relative symlink reaches devbox as a symlink with the same target" link_is "$B/CLAUDE.md" AGENTS.md
+ln -sfn a.txt "$A/CLAUDE.md"
+wait_for "the new target waits for approval on devbox" waiting b CLAUDE.md
+on_b approve CLAUDE.md >/dev/null
+wait_for "a changed symlink target reaches devbox" link_is "$B/CLAUDE.md" a.txt
+on_b log "$B/CLAUDE.md" | sed 's/^/     /'
+on_b log "$B/CLAUDE.md" | grep -q -- "-> AGENTS.md" && on_b log "$B/CLAUDE.md" | grep -q -- "-> a.txt" || fail "hilo log shows a link version as -> target"
+ok "hilo log shows a link version as -> target"
+rm "$A/CLAUDE.md"
+wait_for "the deletion waits for approval on devbox" waiting b CLAUDE.md
+on_b approve CLAUDE.md >/dev/null
+wait_for "a deleted symlink is deleted on devbox" no_entry "$B/CLAUDE.md"
+on_b restore "$B/CLAUDE.md" | sed 's/^/     /'
+link_is "$B/CLAUDE.md" a.txt || fail "hilo restore brings the symlink back as a symlink"
+ok "hilo restore brings the symlink back as a symlink"
+wait_for "the restored link waits for approval on mac" waiting a CLAUDE.md
+on_a approve CLAUDE.md >/dev/null
+wait_for "the restored symlink syncs back to mac" link_is "$A/CLAUDE.md" a.txt
+ln -s /etc/passwd "$A/x"
+echo after-link >"$A/marker2.txt"
+wait_for "a marker after the absolute link reaches devbox" has "$B/marker2.txt" after-link
+no_entry "$B/x" && grep -q "skip x: " "$T/a/daemon.log" || fail "an absolute symlink stays on mac"
+ok "an absolute symlink stays on mac"
+
+echo "== a committed symlink in a repo"
+L=$T/a/code/links
+git init -q -b main "$L"
+echo l >"$L/README.md"
+git -C "$L" add README.md
+git -C "$L" -c user.email=t@t -c user.name=t commit -qm init
+wait_for "the new repo is cloned on devbox" git -C "$T/b/code/links" rev-parse HEAD
+echo agents >"$L/AGENTS.md"
+ln -s AGENTS.md "$L/CLAUDE.md"
+git -C "$L" add AGENTS.md CLAUDE.md
+git -C "$L" -c user.email=t@t -c user.name=t commit -qm links
+# AGENTS.md and CLAUDE.md may arrive one at a time: approve until both are there
+link_in_repo() {
+    on_b approve --all >/dev/null 2>&1 || true
+    link_is "$T/b/code/links/CLAUDE.md" AGENTS.md && [ -z "$(git -C "$L" status --porcelain)" ] && [ -z "$(git -C "$T/b/code/links" status --porcelain)" ]
+}
+wait_for "a committed symlink reaches devbox and git status is clean on both" link_in_repo
+
 echo "== status"
 on_a status | sed 's/^/     /'
 on_b status | grep -E "^(drive|conflicts| )" | sed 's/^/     /'

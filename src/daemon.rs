@@ -286,10 +286,21 @@ struct D {
     tmp: PathBuf,
 }
 
+/// The file at `rel`, or the payload of a symlink there (what the scanner syncs).
 fn read_disk(root: &Path, rel: &str) -> Option<Vec<u8>> {
-    let p = root.join(rel);
-    std::fs::symlink_metadata(&p).ok().filter(|m| m.is_file())?;
-    std::fs::read(p).ok()
+    fsops::read(root, rel).ok().flatten()
+}
+
+/// Why a remote change to `path` must wait for `hilo approve`, judged on the path alone.
+fn code_hold(path: &str, disk: Option<&[u8]>, new: Option<&[u8]>) -> Option<&'static str> {
+    if !runs_code(path) {
+        return None;
+    }
+    // a link's effective content is its target's, which never goes through the scripts comparison
+    if path.rsplit('/').next() == Some("package.json") && !new.is_some_and(|d| d.starts_with(&fsops::link_payload(""))) {
+        return (scripts_of(disk) != scripts_of(new)).then_some("changes the scripts in package.json");
+    }
+    Some("this path runs code")
 }
 
 fn human(n: u64) -> String {
@@ -1019,17 +1030,9 @@ impl D {
         if !origin.is_empty() && self.readonly.iter().any(|r| r == origin) {
             return Some(format!("{origin} is trusted read-only"));
         }
-        if !runs_code(path) {
-            return None;
-        }
-        if path.rsplit('/').next() == Some("package.json") {
-            let disk = read_disk(&self.wts[wi].root, path);
-            if scripts_of(disk.as_deref()) == scripts_of(new) {
-                return None;
-            }
-            return Some("changes the scripts in package.json".into());
-        }
-        Some("this path runs code".into())
+        // reading the disk only matters for package.json
+        let disk = if path.rsplit('/').next() == Some("package.json") { read_disk(&self.wts[wi].root, path) } else { None };
+        code_hold(path, disk.as_deref(), new).map(String::from)
     }
 
     fn hold(&mut self, wt: String, path: String, data: Data, origin: &str, reason: String) {
@@ -1440,8 +1443,14 @@ impl D {
 
     /// (worktree index, unit id, path inside it) for a path from the CLI.
     fn locate(&self, p: &str) -> Option<(usize, String, String)> {
-        let wi = self.wt_for_cwd(p)?;
-        let rel = fsops::slash(canonical_maybe_missing(Path::new(p)).strip_prefix(&self.wts[wi].root).ok()?)?;
+        // a symlink is its own file here, not its target: canonicalize only its folder
+        let p = Path::new(p);
+        let abs = match (p.parent(), p.file_name()) {
+            (Some(d), Some(f)) if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) => canonical_maybe_missing(d).join(f),
+            _ => canonical_maybe_missing(p),
+        };
+        let wi = deepest(self.wts.iter().map(|w| w.root.as_path()), &abs)?;
+        let rel = fsops::slash(abs.strip_prefix(&self.wts[wi].root).ok()?)?;
         Some((wi, self.wts[wi].id()?, rel))
     }
 
@@ -1471,7 +1480,13 @@ impl D {
                     .map(|(i, e)| {
                         let size = if e.hash == NONE { "deleted".into() } else { self.store.size(&e.hash).map_or("-".into(), human) };
                         let who = if e.origin.is_empty() { "-" } else { &e.origin };
-                        format!("{:>3}  {}  {:<8}  {who:<12}  {size:>9}  {}", i + 1, crate::date(e.t_ms / 1000), e.kind.name(), &crate::crypto::hex(&e.hash)[..8])
+                        // a link version reads as its target; only small objects can be one
+                        let link = (self.store.size(&e.hash).is_some_and(|n| n <= 14 + 4096))
+                            .then(|| self.store.get(&e.hash).ok().flatten())
+                            .flatten()
+                            .and_then(|d| fsops::parse_link(&d).map(|t| format!("  -> {t}")))
+                            .unwrap_or_default();
+                        format!("{:>3}  {}  {:<8}  {who:<12}  {size:>9}  {}{link}", i + 1, crate::date(e.t_ms / 1000), e.kind.name(), &crate::crypto::hex(&e.hash)[..8])
                     })
                     .collect::<Vec<_>>()
                     .join("\n"))
@@ -2118,8 +2133,20 @@ pub fn run() -> io::Result<()> {
 }
 
 #[cfg(test)]
+mod symlink_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn code_hold_covers_links() {
+        let pkg = Some(&br#"{"scripts":{"a":"b"}}"#[..]);
+        assert_eq!(code_hold("x/package.json", pkg, pkg), None);
+        assert_eq!(code_hold("package.json", pkg, Some(&fsops::link_payload("other.json"))), Some("this path runs code"));
+        assert_eq!(code_hold("CLAUDE.md", None, Some(&fsops::link_payload("AGENTS.md"))), Some("this path runs code"));
+        assert_eq!(code_hold(".github", None, None), Some("this path runs code"));
+        assert_eq!(code_hold("a.txt", None, None), None);
+    }
     #[test]
     fn new_session_skips_old_broadcasts() {
         let sh = Shared {

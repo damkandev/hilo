@@ -318,7 +318,15 @@ impl Store {
     /// Writes `data` at `root/path` only after keeping what is on disk now (as `Replaced`, unless
     /// it is this path's newest version) and the new version (as `kind`), both synced to disk.
     /// Nothing is written unless both are kept.
+    /// A symlink record (see `fsops::link_payload`) becomes a symlink, if its target is safe.
     pub fn keep_and_write(&mut self, root: &Path, unit: &str, path: &str, data: Option<&[u8]>, kind: Kind, origin: &str) -> io::Result<Option<Stamp>> {
+        let link = match data.filter(|d| d.starts_with(&fsops::link_payload(""))) {
+            Some(d) => match fsops::parse_link(d).filter(|t| fsops::link_ok(path, t)) {
+                Some(t) => Some(t),
+                None => return Err(io::Error::new(io::ErrorKind::InvalidInput, "symlink target is absolute or leaves the folder")),
+            },
+            None => None,
+        };
         // a file there that can't be read is an error: it would be overwritten without a copy
         if let Some(d) = fsops::read(root, path)? {
             let newest = self.by_key.get(&(unit.to_string(), path.to_string())).and_then(|v| v.last());
@@ -328,9 +336,15 @@ impl Store {
         }
         self.put(unit, path, data, kind, origin)?;
         self.journal()?.sync_data()?;
-        fsops::write(root, path, data)
+        match link {
+            Some(t) => fsops::write_link(root, path, t),
+            None => fsops::write(root, path, data),
+        }
     }
 }
+
+#[cfg(test)]
+mod symlink_tests;
 
 #[cfg(test)]
 mod tests {
@@ -352,6 +366,25 @@ mod tests {
         let d = std::env::temp_dir().join(format!("hilo-store-{}", hex(&random::<6>())));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_go_through_keep_and_write() {
+        let (d, w) = (tmp(), tmp());
+        let mut s = open(&d);
+        let bad = fsops::link_payload("../../etc");
+        assert_eq!(s.keep_and_write(&w, "u", "l", Some(&bad), Kind::Remote, "mac").unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert!(s.history("u", "l").is_empty());
+        std::fs::create_dir(w.join("dir")).unwrap();
+        s.keep_and_write(&w, "u", "l", Some(&fsops::link_payload("dir")), Kind::Remote, "mac").unwrap();
+        assert_eq!(std::fs::read_link(w.join("l")).unwrap(), Path::new("dir"));
+        assert!(s.keep_and_write(&w, "u", "l/x", Some(b"x"), Kind::Remote, "mac").is_err());
+        assert!(!w.join("dir/x").exists());
+        // a file over the link: the link's version stays in the history
+        s.keep_and_write(&w, "u", "l", Some(b"file"), Kind::Remote, "mac").unwrap();
+        assert!(w.join("l").symlink_metadata().unwrap().is_file());
+        assert_eq!(s.get(&s.history("u", "l")[1].hash).unwrap(), Some(fsops::link_payload("dir")));
     }
 
     #[test]
