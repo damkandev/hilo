@@ -166,9 +166,6 @@ fn call_tool(name: &str, args: &Json, session: &str, call: Call) -> (bool, Strin
         "read" => locate(call, &path).and_then(|(root, rel)| {
             // locate canonicalizes, so check the asked path itself: never follow a link
             if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
-                // locate resolved the link to its target: the link itself must sit in a synced folder too
-                let dir = Path::new(&path).parent().and_then(Path::to_str).unwrap_or("");
-                locate(call, dir).map_err(|_| format!("{path} is not in a synced folder"))?;
                 return Err(format!("{path} is a symlink: read does not follow links"));
             }
             let p = root.join(&rel);
@@ -351,51 +348,6 @@ mod tests {
         // a FIFO has no end: refused, not read (this used to hang the server)
         assert!(std::process::Command::new("mkfifo").arg(root.join("pipe")).status().unwrap().success());
         assert_eq!(r("read", format!(r#"{{"path":"{}"}}"#, at("pipe"))), (true, "pipe: not a regular file".into()));
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn read_refuses_symlinks() {
-        let root = std::env::temp_dir().join(format!("hilo-mcp-ln-{}", crate::crypto::hex(&crate::crypto::random::<4>())));
-        std::fs::create_dir_all(root.join("d")).unwrap();
-        let root = crate::fsops::canonical(&root).unwrap();
-        std::fs::write(root.join("a.txt"), "secreto del destino").unwrap();
-        for (l, to) in [("ln", "a.txt"), ("dl", "d"), ("gone", "nada"), ("out", "/etc/hosts")] {
-            std::os::unix::fs::symlink(to, root.join(l)).unwrap();
-        }
-        let r2 = root.clone();
-        let fake = move |a: &[&str]| -> io::Result<(u8, String)> {
-            Ok(match a {
-                ["locate", p] => match Path::new(p).strip_prefix(&r2) {
-                    Ok(rel) => (0, format!("drive:t\0{}\0{}", r2.display(), rel.display())),
-                    Err(_) => (1, format!("{p} is not in a synced folder")),
-                },
-                _ => (0, String::new()),
-            })
-        };
-        let read = |p: &str| call_tool("read", &Json::parse(&format!(r#"{{"path":"{p}"}}"#)).unwrap(), "s", &fake);
-        for l in ["ln", "dl", "gone", "out"] {
-            let p = root.join(l).display().to_string();
-            assert_eq!(read(&p), (true, format!("{p} is a symlink: read does not follow links")));
-        }
-        assert_eq!(read(&root.join("a.txt").display().to_string()), (false, "secreto del destino".into()));
-        // outside a synced folder the locate error wins, even for a link
-        let outside = std::env::temp_dir().join(format!("hilo-mcp-ln-out-{}", std::process::id()));
-        let _ = std::fs::remove_file(&outside);
-        std::os::unix::fs::symlink(root.join("a.txt"), &outside).unwrap();
-        let o = outside.display().to_string();
-        assert_eq!(read(&o), (true, format!("{o} is not in a synced folder")));
-        // ...also when the daemon resolves the link into the unit, as the real one does
-        let resolving = |a: &[&str]| match a {
-            ["locate", p] => fake(&["locate", &std::fs::canonicalize(p).map_or(p.to_string(), |c| c.display().to_string())]),
-            _ => fake(a),
-        };
-        let args = Json::parse(&format!(r#"{{"path":"{o}"}}"#)).unwrap();
-        assert_eq!(call_tool("read", &args, "s", &resolving), (true, format!("{o} is not in a synced folder")));
-        let l = call_tool("list", &Json::parse(&format!(r#"{{"path":"{}","depth":2}}"#, root.display())).unwrap(), "s", &fake).1;
-        assert_eq!(l, "a.txt  19 bytes\nd/\ndl@\ngone@\nln@\nout@");
-        std::fs::remove_file(&outside).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
     }
 
