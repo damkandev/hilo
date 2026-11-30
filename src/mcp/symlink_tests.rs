@@ -121,12 +121,28 @@ fn read_of_a_symlink_is_refused_when_the_daemon_resolves_it() {
 }
 
 #[test]
-fn read_of_a_symlink_outside_a_synced_folder_keeps_the_locate_error() {
+fn read_of_a_symlink_outside_every_synced_folder_keeps_the_locate_error() {
+    // link and target both live outside the unit: locate fails whether or not the daemon resolves links
     let u = Unit::new();
-    let outside = Unit::new();
-    let target = u.file("a.txt", MARK);
+    let outside = Unit::new(); // not a unit of this daemon
+    let target = outside.file("private.txt", MARK);
     let link = outside.link("link.txt", &target);
-    assert_eq!(read(&link, &u.daemon(false)), (true, format!("{} is not in a synced folder", link.display())));
+    let dangling = outside.link("dangling", outside.at("missing.txt"));
+    for resolve in [false, true] {
+        let d = u.daemon(resolve);
+        for p in [&link, &dangling] {
+            assert_eq!(read(p, &d), (true, format!("{} is not in a synced folder", p.display())), "resolve={resolve}");
+        }
+    }
+}
+
+#[test]
+fn read_of_a_symlink_with_the_daemon_down_keeps_the_daemon_error() {
+    let u = Unit::new();
+    let target = u.file("a.txt", MARK);
+    let link = u.link("link.txt", &target);
+    let down = |_: &[&str]| -> io::Result<(u8, String)> { Err(io::Error::from(io::ErrorKind::NotFound)) };
+    assert_eq!(read(&link, &down), (true, NOT_RUNNING.to_string()));
 }
 
 #[test]
