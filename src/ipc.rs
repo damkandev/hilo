@@ -137,7 +137,11 @@ fn handle(mut s: Stream, sh: &Shared, tx: &Sender<Ev>) -> io::Result<()> {
             Some((wt, rel)) => {
                 let mut t = sh.leases.lock().unwrap();
                 match t.holder(&wt, &rel) {
-                    Some(e) if e.session != *session => (2, lease::busy_message(&rel, e)),
+                    Some(e) if e.session != *session => {
+                        let busy = lease::busy_message(&rel, e);
+                        drop(t);
+                        with_notices(sh, session, 2, busy)
+                    }
                     _ => {
                         t.claim(&wt, &rel, session, &sh.name); // optimistic; the anchor has the last word
                         drop(t);
@@ -156,6 +160,12 @@ fn handle(mut s: Stream, sh: &Shared, tx: &Sender<Ev>) -> io::Result<()> {
                 let _ = tx.send(Ev::Touched(PathBuf::from(path)));
             }
             with_notices(sh, session, 0, String::new())
+        }
+        // release without taking the session's notices
+        ["leave", session] => {
+            sh.leases.lock().unwrap().release("", "", session);
+            sh.send(Msg::Release { wt: String::new(), path: String::new(), session: session.to_string() });
+            (0, String::new())
         }
         ["release", session, rest @ ..] => {
             let (wt, rel) = match rest.first().and_then(|p| sh.locate(Path::new(p))) {

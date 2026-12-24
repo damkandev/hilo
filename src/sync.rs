@@ -51,7 +51,8 @@ impl Data {
         let mut w = W::default();
         let mut lit = 0; // start of the bytes not yet covered
         if base.len() >= b && new.len() >= b {
-            let mut idx: HashMap<u32, usize, BuildHasherDefault<Mix>> = HashMap::with_capacity_and_hasher(base.len() / b, Default::default());
+            let mut idx: HashMap<u32, usize, BuildHasherDefault<Mix>> = HashMap::with_capacity_and_hasher(2 * (base.len() / b), Default::default());
+            // twice the room: nearly every probe is a miss, and those crawl in a table that is almost full
             for off in (0..=base.len() - b).step_by(b) {
                 idx.entry(Roll::new(&base[off..off + b]).sum()).or_insert(off);
             }
@@ -280,6 +281,11 @@ impl Replica {
             Some(op) => op.new,
             None => self.confirmed.get(k).copied().unwrap_or(NONE),
         }
+    }
+
+    /// Is `new` the next of our changes to `k` that the anchor has to answer?
+    pub fn is_waiting(&self, k: &Key, new: Hash) -> bool {
+        self.pending.get(k).and_then(VecDeque::front).is_some_and(|op| op.new == new)
     }
 
     /// Will `applied` need the op's content to write it?

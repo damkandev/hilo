@@ -120,7 +120,7 @@ hilo token create --path ~/notas/clientes --expires 7d --read-only   # una carpe
 | --- | --- |
 | **Cada escritura, en todas partes** | Un archivo que escribe un agente aparece en tus otras máquinas en milisegundos, en repos y en drives. |
 | **No se pierde nada** | Si dos máquinas cambian el mismo archivo a la vez, una gana y la versión de la otra queda guardada: en una rama `hilo/conflict/<rama>/<fecha>` si es un repo, en el historial de hilo si es un drive. Al agente que perdió se le dice dónde quedó su versión. |
-| **Los agentes se enteran antes** | Antes de que un agente edite un archivo que otro está editando, Claude Code bloquea la edición y le dice quién lo tiene, dónde y por cuánto tiempo. |
+| **Los agentes se enteran antes** | Antes de que un agente edite un archivo que otro está editando, se le avisa quién lo tiene, dónde y por cuánto tiempo. Es un aviso: la edición nunca se bloquea. |
 | **Ramas y commits** | Los commits viajan con los archivos, las ramas avanzan en todas las máquinas y un worktree nuevo en una aparece en las demás. |
 | **Repos nuevos, solos** | Haz `git init` en una carpeta vinculada, el primer commit, y el repo aparece en la otra máquina con su historial y sus archivos sin commitear. |
 | **Agentes sin hooks ni disco** | `hilo mcp` le da a cualquier agente `read`, `write`, `list` y `search` sobre las carpetas sincronizadas, y sobre nada fuera de ellas. Un `write` toma el lease y se sincroniza al instante. |

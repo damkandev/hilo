@@ -1,5 +1,6 @@
 //! `hilo hook pre|post|stop`, run by Claude Code with the event as JSON on stdin.
-//! Exit 2 + stderr = Claude Code blocks the tool (pre) or shows the message to the agent.
+//! Exit 2 + stderr = Claude Code blocks the tool (pre) or shows the message to the agent. Only reads of
+//! secrets block; leases and notices go in `additionalContext`.
 //! If the daemon is down, hooks fail open: the anchor's ordering rule still protects every write.
 #![forbid(unsafe_code)]
 use crate::fsops::is_env_name;
@@ -18,9 +19,14 @@ pub fn mentions_env(cmd: &str) -> bool {
     let mut i = 0;
     while let Some(off) = cmd[i..].find(".env") {
         let at = i + off;
-        let before_ok = at == 0 || b" \t/'\"=<>(:`$;|&".contains(&b[at - 1]);
+        let before = if at == 0 { b'\n' } else { b[at - 1] };
+        let before_ok = b" \t\r\n/'\"=<>(:`$;|&@{,".contains(&before);
         let rest = &cmd[at + 4..];
-        let after_ok = rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace() || "'\";|&)*>".contains(c)) || (rest.starts_with('.') && !rest.starts_with(".example"));
+        let after_ok = rest.is_empty()
+            || rest.starts_with(|c: char| c.is_whitespace() || "'\";|&)*>{".contains(c))
+            || (rest.starts_with([',', '}']) && cmd[..at].rsplit_once('{').is_some_and(|(_, l)| l.is_empty() && rest.starts_with(',') || l.ends_with(',') && !l.contains(char::is_whitespace)))
+            || (rest.starts_with('`') && cmd[..at].rsplit('`').next().is_some_and(|c| c.contains(' '))) // `cat .env`, not a code span
+            || (rest.starts_with('.') && !rest.starts_with(".example"));
         if before_ok && after_ok {
             return true;
         }
@@ -31,7 +37,7 @@ pub fn mentions_env(cmd: &str) -> bool {
 
 /// The hilo home (`.hilo`, or wherever HILO_HOME points) as whole path components
 /// (so a `-backup` sibling or `x.hilo.json` don't count).
-fn touches_hilo_home(s: &str) -> bool {
+pub fn touches_hilo_home(s: &str) -> bool {
     let at = |n: &str, sep_before: bool| {
         s.match_indices(n).any(|(i, _)| {
             let after = s[i + n.len()..].chars().next();
@@ -41,7 +47,8 @@ fn touches_hilo_home(s: &str) -> bool {
     let home = crate::config::home();
     let home = home.to_string_lossy();
     let home = home.trim_end_matches(['/', '\\']);
-    at(".hilo", true) || (!home.is_empty() && at(home, false))
+    let relative = s.match_indices(".hilo/").any(|(i, _)| s[..i].chars().next_back().is_none_or(char::is_whitespace));
+    relative || at(".hilo", true) || (!home.is_empty() && at(home, false))
 }
 
 /// Path separators: Windows takes `\` too.
@@ -54,9 +61,9 @@ fn sep(c: char) -> bool {
 pub fn sensitive(tool: &str, input: &Json) -> Option<&'static str> {
     let field = |k: &str| input.get(k).and_then(Json::str);
     let mut looked: Vec<&str> = ["file_path", "notebook_path", "path", "glob"].iter().filter_map(|k| field(k)).collect();
-    if tool == "Bash" {
-        looked.extend(field("command"));
-    }
+    // a command counts for what it opens, not for the text in it
+    let opened = field("command").filter(|_| tool == "Bash").map(crate::shell::opened).unwrap_or_default();
+    looked.push(&opened);
     if looked.iter().any(|s| touches_hilo_home(s)) {
         return Some(HILO_MSG);
     }
@@ -64,7 +71,7 @@ pub fn sensitive(tool: &str, input: &Json) -> Option<&'static str> {
     let env = match tool {
         "Read" => name_of("file_path").is_some_and(|n| is_env_name(&n)),
         "Grep" => name_of("path").is_some_and(|n| is_env_name(&n)) || field("glob").is_some_and(|g| g.contains(".env") && !g.contains(".env.example")),
-        "Bash" => field("command").is_some_and(mentions_env),
+        "Bash" => mentions_env(&opened),
         _ => false,
     };
     env.then_some(ENV_MSG)
@@ -84,7 +91,15 @@ pub fn run(kind: &str) -> i32 {
             if let Some(m) = sensitive(tool, &input) {
                 (2, m.to_string())
             } else if let (true, Some(p)) = (EDIT_TOOLS.contains(&tool), &path) {
-                call(&["claim", &session, p]).unwrap_or((0, String::new()))
+                // someone else's lease, or news from hilo: the agent hears it, the edit goes on
+                // (the anchor's rule keeps both versions if two agents do write the same file)
+                let (_, m) = call(&["claim", &session, p]).unwrap_or((0, String::new()));
+                if !m.is_empty() {
+                    let m = if m.contains("is being edited by another agent") { format!("{m}\nPrefer another file. If you go on with this one, re-read it first.") } else { m };
+                    let out = Json::obj(vec![("hookEventName", Json::s("PreToolUse")), ("additionalContext", Json::s(&m))]);
+                    println!("{}", Json::obj(vec![("hookSpecificOutput", out)]));
+                }
+                (0, String::new())
             } else {
                 (0, String::new())
             }
@@ -94,9 +109,9 @@ pub fn run(kind: &str) -> i32 {
             _ => (0, String::new()),
         },
         "stop" => {
-            let r = call(&["release", &session]).unwrap_or((0, String::new()));
-            // don't keep an agent alive in a loop: only interrupt a first stop
-            if ev.get("stop_hook_active") == Some(&Json::Bool(true)) { (0, String::new()) } else { r }
+            // don't keep an agent alive in a loop: only interrupt a first stop (its notices wait)
+            let again = ev.get("stop_hook_active") == Some(&Json::Bool(true));
+            call(&[if again { "leave" } else { "release" }, &session]).unwrap_or((0, String::new()))
         }
         _ => (0, String::new()),
     };

@@ -11,6 +11,7 @@ HILO_KEYCHAIN=0 HILO_NOTIFY=0 cargo test --offline   # includes the 400k-step si
 cargo test -- --ignored keychain                      # touches the real login Keychain
 cargo vet
 cargo build --release && bash scripts/e2e-drive.sh target/release/hilo   # real daemons in a temp dir
+bash scripts/e2e-branch.sh target/release/hilo                            # the same, switching branches
 ```
 
 Every crate is vendored in `vendor/`, so the build never touches the network. `scripts/e2e-drive.sh` starts an anchor, a

@@ -11,6 +11,7 @@ HILO_KEYCHAIN=0 HILO_NOTIFY=0 cargo test --offline   # incluye la simulación de
 cargo test -- --ignored keychain                      # usa el Keychain real de tu sesión
 cargo vet
 cargo build --release && bash scripts/e2e-drive.sh target/release/hilo   # daemons reales en una carpeta temporal
+bash scripts/e2e-branch.sh target/release/hilo                             # lo mismo, cambiando de rama
 ```
 
 Todos los crates están vendorizados en `vendor/`, así que la compilación nunca toca la red. `scripts/e2e-drive.sh` levanta

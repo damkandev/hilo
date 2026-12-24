@@ -16,6 +16,7 @@ mod noise;
 mod scan;
 mod secret;
 mod setup;
+mod shell;
 mod store;
 mod sync;
 mod tui;
