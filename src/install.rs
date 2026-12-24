@@ -262,7 +262,13 @@ fn service(bin: &Path, add: bool) -> Option<String> {
         let domain = format!("gui/{}", unsafe { getuid() });
         // The label is per user, not per HOME: only touch the loaded job if it is ours (our plist exists).
         if p.exists() {
-            run("launchctl", &["bootout", &format!("{domain}/{LABEL}")]);
+            let job = format!("{domain}/{LABEL}");
+            // it returns while the daemon is still saving, and until it is out launchd refuses a new one
+            let mut tries = if run("launchctl", &["bootout", &job]) { 60 } else { 0 };
+            while tries > 0 && run("launchctl", &["print", &job]) {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                tries -= 1;
+            }
         }
         if !add {
             return std::fs::remove_file(&p).ok().map(|_| format!("removed {}", p.display()));

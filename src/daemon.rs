@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -30,6 +31,10 @@ const POLL: Duration = Duration::from_secs(1); // plan B without a watcher
 const SAVE: Duration = Duration::from_secs(2);
 const TIME_SYNC: Duration = Duration::from_secs(30);
 const PRUNE: Duration = Duration::from_secs(3600);
+
+/// Set by SIGTERM (a restart, an update, a shutdown): save and leave. Without it, what arrived since
+/// the last save looks like an edit made on this machine when the daemon is back.
+pub static STOP: AtomicBool = AtomicBool::new(false);
 
 pub enum Ev {
     Up(Sender<Msg>),
@@ -2205,6 +2210,8 @@ pub fn run() -> io::Result<()> {
         d.rebuild_watcher(); // drives only: discover() had nothing to watch
     }
 
+    #[cfg(unix)]
+    crate::catch_stop();
     let (mut last_tick, mut last_full, mut last_save, mut last_time, mut last_prune) = (Instant::now(), Instant::now(), Instant::now(), Instant::now(), Instant::now());
     loop {
         match rx.recv_timeout(TICK.saturating_sub(last_tick.elapsed())) {
@@ -2238,9 +2245,13 @@ pub fn run() -> io::Result<()> {
             last_prune = Instant::now();
             d.prune();
         }
-        if last_save.elapsed() >= SAVE {
+        let stop = STOP.load(Ordering::Relaxed);
+        if stop || last_save.elapsed() >= SAVE {
             last_save = Instant::now();
             d.save();
+        }
+        if stop {
+            return Ok(());
         }
     }
 }

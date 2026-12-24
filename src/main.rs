@@ -809,6 +809,27 @@ fn uninstall() -> Result<(), String> {
 #[cfg(unix)]
 extern "C" {
     fn signal(sig: i32, handler: usize) -> usize;
+    fn alarm(seconds: u32) -> u32;
+    fn _exit(code: i32) -> !;
+}
+
+/// The daemon's loop has 5 s to notice; then, or on a second SIGTERM, it ends as it is.
+#[cfg(unix)]
+extern "C" fn on_stop(_: i32) {
+    unsafe {
+        if daemon::STOP.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            _exit(0);
+        }
+        alarm(5);
+    }
+}
+
+/// From here on SIGTERM asks the daemon to save and leave.
+#[cfg(unix)]
+fn catch_stop() {
+    for sig in [15, 14] {
+        unsafe { signal(sig, on_stop as *const () as usize) }; // SIGTERM, and the SIGALRM of `alarm`
+    }
 }
 
 fn main() -> ExitCode {

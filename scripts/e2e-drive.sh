@@ -44,12 +44,13 @@ wait_for() {
     for _ in $(seq 200); do "$@" >/dev/null 2>&1 && { ok "$what"; return; }; sleep 0.2; done
     fail "$what"
 }
+finds() { grep "$@" | cat >/dev/null; } # reads it all: after `grep -q` leaves, hilo gets a SIGPIPE and pipefail fails
 has() { [ -f "$1" ] && [ "$(cat "$1")" = "$2" ]; }
 gone() { [ ! -e "$1" ]; }
 # a plain command, not a function, so $! is the daemon itself (STOP/kill must reach it)
 start() { HOME=$T/$1/home HILO_HOME=$T/$1/hilo HILO_KEYCHAIN=0 HILO_NOTIFY=0 HILO_NO_SERVICE=1 "$HILO" daemon 2>>"$T/$1/daemon.log" & PIDS+=($!); }
 up() { run_on "$1" status >/dev/null 2>&1; }
-synced() { run_on "$1" status 2>/dev/null | grep -q "drive .*notes, " && ! run_on "$1" status | grep -q "waiting to send"; }
+synced() { run_on "$1" status 2>/dev/null | finds "drive .*notes, " && ! run_on "$1" status | finds "waiting to send"; }
 
 echo "== setup in $T (anchor on 127.0.0.1:$PORT)"
 on_a init --listen "127.0.0.1:$PORT" --no-service --name mac --folder "$T/a/code" >/dev/null
@@ -92,7 +93,7 @@ wait_for "a delete on mac reaches devbox" gone "$B/deep/er/n.md"
 
 echo "== trash and restore on devbox (deleted by mac)"
 in_dir "$B" on_b trash | sed 's/^/     /'
-in_dir "$B" on_b trash | grep -q "deep/er/n.md  deleted by mac" || fail "trash lists deep/er/n.md"
+in_dir "$B" on_b trash | finds "deep/er/n.md  deleted by mac" || fail "trash lists deep/er/n.md"
 ok "hilo trash lists the file mac deleted"
 on_b restore "$B/deep/er/n.md" | sed 's/^/     /'
 has "$B/deep/er/n.md" nested || fail "restore brings it back on devbox"
@@ -114,8 +115,8 @@ sleep 1
 has "$A/c.txt" "mac's version" || fail "mac keeps its version"
 ok "one winner on both disks"
 on_b log "$B/c.txt" | sed 's/^/     /'
-on_b log "$B/c.txt" | grep -q " conflict " || fail "devbox's log shows the conflict"
-on_b status | grep -q "1 in drives" || fail "status counts the drive conflict"
+on_b log "$B/c.txt" | finds " conflict " || fail "devbox's log shows the conflict"
+on_b status | finds "1 in drives" || fail "status counts the drive conflict"
 ok "devbox's log and status show the conflict"
 on_b restore "$B/c.txt" --conflict | sed 's/^/     /'
 has "$B/c.txt" "devbox's version" || fail "restore --conflict brings devbox's version back"
@@ -131,10 +132,10 @@ wait_for "devbox settled again" synced b
 echo "mac again" >"$A/a.txt"
 wait_for "the edit reaches devbox" has "$B/a.txt" "mac again"
 on_b log "$B/a.txt" | sed 's/^/     /'
-on_b log "$B/a.txt" | grep -q " replaced " || fail "devbox kept what was on disk as replaced"
+on_b log "$B/a.txt" | finds " replaced " || fail "devbox kept what was on disk as replaced"
 ok "devbox's log has the replaced version"
-on_b log "$B/a.txt" | grep -q " remote " || fail "remote entry"
-on_a log "$A/a.txt" | grep -q " local " || fail "local entry on mac"
+on_b log "$B/a.txt" | finds " remote " || fail "remote entry"
+on_a log "$A/a.txt" | finds " local " || fail "local entry on mac"
 on_a log "$A/a.txt" | sed 's/^/     /'
 ok "logs show local and remote entries"
 
@@ -154,17 +155,17 @@ ok "nothing outside notes/clientes reaches the sandbox"
 echo out >"$C/fuera.md"
 echo in >"$C/clientes/nuevo.md"
 wait_for "a file it writes inside reaches mac" has "$A/clientes/nuevo.md" in
-kept_here() { run_on c status | grep -q "1 files outside the scope, kept here only" && ! run_on c status | grep -q "waiting to send"; }
+kept_here() { run_on c status | finds "1 files outside the scope, kept here only" && ! run_on c status | finds "waiting to send"; }
 wait_for "a file it writes outside stays there, and nothing waits forever" kept_here
 gone "$A/fuera.md" || fail "fuera.md reached mac"
 on_c status | grep -E "^(scope|  )" | sed 's/^/     /'
-on_c status | grep -q "^scope     drive:notes/clientes$" || fail "status shows the scope"
+on_c status | finds "^scope     drive:notes/clientes$" || fail "status shows the scope"
 grep -q "fuera.md is outside what this sandbox's token may sync (drive:notes/clientes)" "$T/c/daemon.log" || fail "the sandbox logs why"
 ok "the sandbox's status and log say why fuera.md stays there"
 
 echo "== devbox's drive folder goes away (unmounted) and comes back"
-paused() { run_on "$1" status | grep -q "^drive .*(paused: "; }
-syncing() { run_on "$1" status | grep -q "^drive .*notes, "; }
+paused() { run_on "$1" status | finds "^drive .*(paused: "; }
+syncing() { run_on "$1" status | finds "^drive .*notes, "; }
 mv "$B" "$B.away"
 wait_for "devbox pauses the drive" paused b
 echo "mac while devbox was away" >"$A/a.txt"
@@ -213,13 +214,13 @@ wait_for "and its edits reach devbox" has "$B/new1.txt" "after the swap"
 echo "== hilo's own folder never syncs"
 out=$(on_a add --drive "$T/a" --as all 2>&1) && fail "a drive holding HILO_HOME was accepted"
 echo "     $out"
-echo "$out" | grep -q "hilo's own folder" || fail "the refusal says why"
+echo "$out" | finds "hilo's own folder" || fail "the refusal says why"
 on_a add --drive "$T/a/hilo/tmp" --as t >/dev/null 2>&1 && fail "a drive inside HILO_HOME was accepted"
 ok "a drive around or inside HILO_HOME is refused"
 mkdir -p "$T/d/home"
 out=$(cd "$T/d/home" && HOME=$T/d/home HILO_HOME=$T/d/home/.hilo HILO_KEYCHAIN=0 HILO_NOTIFY=0 HILO_NO_SERVICE=1 HILO_TOKEN=$TOKEN "$HILO" up --drive notes --no-wait 2>&1) && fail "hilo up --drive in \$HOME was accepted"
 echo "     $out"
-echo "$out" | grep -q "hilo's own folder" || fail "hilo up --drive in \$HOME says why"
+echo "$out" | finds "hilo's own folder" || fail "hilo up --drive in \$HOME says why"
 ok "hilo up --drive from \$HOME is refused with a clear message"
 
 echo "== a repo inside a drive syncs as a repo; an empty folder stays a folder of repos"
@@ -229,18 +230,18 @@ echo p >"$A/proj/p.txt"
 git -C "$A/proj" add p.txt
 git -C "$A/proj" -c user.email=t@t -c user.name=t commit -qm p
 on_a add "$A/proj" | sed 's/^/     /'
-on_a status | grep -q "^  $A/proj \[main\]" || fail "the repo inside the drive is synced as a repo"
+on_a status | finds "^  $A/proj \[main\]" || fail "the repo inside the drive is synced as a repo"
 ok "a repo inside a drive can be added"
 mkdir -p "$T/a/empty"
 out=$(on_a add "$T/a/empty")
 echo "     $out"
-echo "$out" | grep -q "hilo add --drive" || fail "the empty folder's message mentions --drive"
-on_a status | grep -q "^folder .*/a/empty " || fail "an empty folder is linked as a folder of repos"
+echo "$out" | finds "hilo add --drive" || fail "the empty folder's message mentions --drive"
+on_a status | finds "^folder .*/a/empty " || fail "an empty folder is linked as a folder of repos"
 ok "an empty folder is linked as a folder of repos, with a hint about --drive"
 
 echo "== relative symlinks travel as symlinks"
 # CLAUDE.md runs code: every change to it waits for `hilo approve` on the machine it reaches
-waiting() { run_on "$1" approve | grep -q "$2"; }
+waiting() { run_on "$1" approve | finds "$2"; }
 link_is() { [ -L "$1" ] && [ "$(readlink "$1")" = "$2" ]; }
 no_entry() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
 ln -s AGENTS.md "$A/CLAUDE.md" # AGENTS.md is never created: a dangling link travels too
@@ -252,7 +253,7 @@ wait_for "the new target waits for approval on devbox" waiting b CLAUDE.md
 on_b approve CLAUDE.md >/dev/null
 wait_for "a changed symlink target reaches devbox" link_is "$B/CLAUDE.md" a.txt
 on_b log "$B/CLAUDE.md" | sed 's/^/     /'
-on_b log "$B/CLAUDE.md" | grep -q -- "-> AGENTS.md" && on_b log "$B/CLAUDE.md" | grep -q -- "-> a.txt" || fail "hilo log shows a link version as -> target"
+on_b log "$B/CLAUDE.md" | finds -- "-> AGENTS.md" && on_b log "$B/CLAUDE.md" | finds -- "-> a.txt" || fail "hilo log shows a link version as -> target"
 ok "hilo log shows a link version as -> target"
 rm "$A/CLAUDE.md"
 wait_for "the deletion waits for approval on devbox" waiting b CLAUDE.md
