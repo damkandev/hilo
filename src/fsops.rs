@@ -206,6 +206,20 @@ extern "C" {
     fn symlinkat(target: *const c_char, fd: c_int, path: *const c_char) -> c_int;
 }
 
+/// Hands a file to the drive without waiting for the drive's own cache: what `fsync` does on macOS,
+/// 60x cheaper than the F_FULLFSYNC behind `sync_all` there. Elsewhere it is `sync_all`.
+pub fn sync_soft(f: &std::fs::File) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn fsync(fd: c_int) -> c_int;
+        }
+        check(unsafe { fsync(f.as_raw_fd()) }).map(|_| ())
+    }
+    #[cfg(not(target_os = "macos"))]
+    f.sync_all()
+}
+
 #[cfg(unix)]
 fn cstr(s: &str) -> io::Result<CString> {
     CString::new(s).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul in path"))

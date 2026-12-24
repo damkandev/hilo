@@ -158,7 +158,7 @@ fn call_tool(name: &str, args: &Json, session: &str, call: Call) -> (bool, Strin
         "claim" | "release" | "who" => {
             let r = match name {
                 "claim" => call(&["claim", session, &path]).map(|(c, t)| if c == 0 { format!("claimed {path}") } else { t }),
-                "release" => call(&["release", session, &path]).map(|_| format!("released {path}")),
+                "release" => call(&["release", session, &path]).map(|(_, t)| format!("released {path}\n\n{t}").trim_end().to_string()),
                 _ => call(&["who", &path]).map(|(_, t)| t),
             };
             return (false, r.unwrap_or_else(|_| format!("{NOT_RUNNING}; go ahead")));
@@ -191,7 +191,7 @@ fn call_tool(name: &str, args: &Json, session: &str, call: Call) -> (bool, Strin
             match call(&["claim", session, &path]) {
                 Err(e) => return Err(failed(e, "claim")),
                 // the busy answer is exactly lease::busy_message; anything else with code 2 is notices
-                Ok((2, t)) if t.starts_with(&format!("hilo: {rel} is being edited by another agent")) => return Err(t),
+                Ok((2, t)) if t.starts_with(&format!("hilo: {rel} is being edited by another agent")) => return Err(format!("{t}\nNot written: work on another file or wait.")),
                 Ok((_, t)) => notes.push(t),
             }
             fsops::write(&root, &rel, Some(content.as_bytes())).map_err(|e| format!("{rel}: {e}"))?;

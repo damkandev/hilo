@@ -116,7 +116,7 @@ sequenceDiagram
     A-->>DS: lease: B en el servidor, 120 s
     A-->>DM: lease: B en el servidor, 120 s
     MA->>DM: PreToolUse: Edit app.ts
-    DM-->>MA: bloqueado: el agente B en el servidor tiene app.ts, por 2 min
+    DM-->>MA: permitido, con un aviso: el agente B en el servidor tiene app.ts, por 2 min
 ```
 
 El daemon local concede al tiro un archivo libre y le avisa al ancla; el ancla tiene la última
@@ -176,4 +176,5 @@ bindings de FSEvents e inotify están escritos sobre la biblioteca estándar y l
 | `net.rs` · `noise.rs` · `wire.rs` · `crypto.rs` | conexiones y proxies, el canal Noise, el framing |
 | `vault.rs` · `secret.rs` | la bóveda de `.env`, el Keychain y `~/.hilo/secrets` |
 | `lease.rs` · `hooks.rs` · `mcp.rs` · `grep.rs` | leases, hooks de Claude Code, el servidor MCP y sus herramientas de archivos, `hilo grep` |
+| `shell.rs` | qué puede abrir un comando de Bash, para que el hook bloquee lecturas de secretos y no textos que los nombran. Una barrera contra accidentes, no un sandbox |
 | `setup.rs` · `install.rs` · `tui.rs` | el asistente, los servicios en segundo plano, la interfaz de terminal |

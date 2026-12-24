@@ -99,14 +99,14 @@ fn read_blob(h: &Hash) -> io::Result<Option<Vec<u8>>> {
 
 fn write_blob(h: &Hash, d: &[u8]) -> io::Result<()> {
     let p = blob_path(h);
-    if p.exists() {
+    // a blob torn by a power cut has a name but not its content: written again
+    if std::fs::read(&p).is_ok_and(|b| crate::crypto::sha256(&b) == *h) {
         return Ok(());
     }
-    // durable before it gets its name: a blob that exists is never written again
     let tmp = p.with_extension("tmp");
     let mut f = File::create(&tmp)?;
     f.write_all(d)?;
-    f.sync_all()?;
+    crate::fsops::sync_soft(&f)?; // on macOS the drive may still hold it: checked above
     std::fs::rename(tmp, p)
 }
 

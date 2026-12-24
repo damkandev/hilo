@@ -9,7 +9,8 @@ use crate::crypto::{hex, sha256};
 use crate::fsops::{self, Stamp};
 use crate::sync::{hash_of, Hash, Key, NONE};
 use crate::wire::{Rd, W};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use crate::config::{DirBuilderExt, OpenOptionsExt};
@@ -41,6 +42,14 @@ pub struct Entry {
     pub origin: String,
 }
 
+/// What a background flush did: objects on disk, objects the disk refused, journal bytes on disk.
+type Flushed = (Vec<Hash>, Vec<Hash>, u64);
+
+/// Windows only flushes a handle open for writing.
+fn open_to_sync(p: &Path) -> io::Result<File> {
+    OpenOptions::new().write(true).open(p)
+}
+
 pub struct Store {
     root: PathBuf,
     entries: Vec<Entry>, // journal order
@@ -48,6 +57,10 @@ pub struct Store {
     sizes: HashMap<Hash, u64>, // objects on disk
     journal: Option<File>, // None: the journal is damaged, so nothing is recorded (and nothing overwritten)
     len: u64, // journal bytes known good
+    /// objects not known to be on disk yet, and how much of the journal is
+    unsynced: HashSet<Hash>,
+    synced_len: u64,
+    flushing: Option<Receiver<Flushed>>,
     _lock: File,
 }
 
@@ -138,14 +151,18 @@ impl Store {
             j.set_len(good as u64)?;
             Some(j)
         };
-        let mut sizes = HashMap::new();
+        let (mut sizes, mut unsynced) = (HashMap::new(), HashSet::new());
         for e in std::fs::read_dir(root.join("objects"))?.flatten() {
             let h = e.file_name().to_str().and_then(crate::crypto::unhex).and_then(|v| Hash::try_from(v).ok());
             if let (Some(h), Ok(m)) = (h, e.metadata()) {
                 sizes.insert(h, m.len());
+                // the daemon before this one may have ended without flushing it
+                if m.modified().ok().and_then(|t| t.elapsed().ok()).is_none_or(|t| t.as_secs() < 3600) {
+                    unsynced.insert(h);
+                }
             }
         }
-        let mut s = Store { root, entries, by_key: HashMap::new(), sizes, journal, len: good as u64, _lock: lock };
+        let mut s = Store { root, entries, by_key: HashMap::new(), sizes, journal, len: good as u64, unsynced, synced_len: 0, flushing: None, _lock: lock };
         s.reindex();
         Ok(s)
     }
@@ -179,10 +196,9 @@ impl Store {
             let tmp = p.with_extension("tmp");
             let mut f = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
             f.write_all(d)?;
-            f.sync_all()?;
             std::fs::rename(tmp, p)?;
-            File::open(self.root.join("objects"))?.sync_all()?; // the rename itself
             self.sizes.insert(hash, d.len() as u64);
+            self.unsynced.insert(hash);
         }
         let e = Entry { t_ms: now_ms(), unit: unit.into(), path: path.into(), hash, kind, origin: origin.into() };
         let b = encode(&e);
@@ -196,6 +212,64 @@ impl Store {
         self.by_key.entry((e.unit.clone(), e.path.clone())).or_default().push(self.entries.len());
         self.entries.push(e);
         Ok(hash)
+    }
+
+    /// Waits until version `h`, about to be overwritten in the worktree, is on disk with its record.
+    fn settle(&mut self, h: &Hash) -> io::Result<()> {
+        if self.unsynced.contains(h) {
+            if let Err(e) = open_to_sync(&self.object(h)).and_then(|f| f.sync_all()) {
+                self.refused(h); // a second fsync would say yes without the data being there
+                return Err(e);
+            }
+            #[cfg(unix)] // the rename itself; Windows can't open a directory as a file
+            File::open(self.root.join("objects"))?.sync_all()?;
+            self.unsynced.remove(h);
+        } else if self.synced_len == self.len {
+            return Ok(());
+        }
+        self.journal()?.sync_data()?;
+        self.synced_len = self.len;
+        Ok(())
+    }
+
+    /// The disk didn't take this object: the next put writes it again.
+    fn refused(&mut self, h: &Hash) {
+        self.unsynced.remove(h);
+        self.sizes.remove(h);
+    }
+
+    /// Sends what is not on disk yet there, off the main loop. Called every couple of seconds.
+    pub fn flush_later(&mut self) {
+        match self.flushing.as_ref().map(Receiver::try_recv) {
+            Some(Err(TryRecvError::Empty)) => return,
+            Some(Ok((done, bad, len))) => {
+                if !bad.is_empty() {
+                    crate::log!("history: the disk refused {} version(s); they are written again before their files change", bad.len());
+                }
+                bad.iter().for_each(|h| self.refused(h));
+                done.iter().for_each(|h| _ = self.unsynced.remove(h));
+                self.synced_len = self.synced_len.max(len);
+            }
+            Some(Err(TryRecvError::Disconnected)) | None => {} // failed: tried again now
+        }
+        self.flushing = None;
+        if self.unsynced.is_empty() && self.synced_len == self.len {
+            return;
+        }
+        let Some(Ok(j)) = self.journal.as_ref().map(File::try_clone) else { return };
+        let (hs, dir, len) = (self.unsynced.iter().copied().collect::<Vec<_>>(), self.root.join("objects"), self.len);
+        let (tx, rx) = channel();
+        std::thread::spawn(move || -> io::Result<()> {
+            // one that is gone was pruned
+            let ok = |h: &Hash| open_to_sync(&dir.join(hex(h))).and_then(|f| fsops::sync_soft(&f)).map_or_else(|e| e.kind() == io::ErrorKind::NotFound, |_| true);
+            let (done, bad) = hs.into_iter().partition(ok);
+            #[cfg(unix)]
+            fsops::sync_soft(&File::open(&dir)?)?;
+            j.sync_data()?; // on macOS this one flushes the drive, with all of the above
+            let _ = tx.send((done, bad, len));
+            Ok(())
+        });
+        self.flushing = Some(rx);
     }
 
     /// The content of a version. A damaged object is an error.
@@ -294,6 +368,7 @@ impl Store {
             })?;
             self.journal = Some(f);
             self.len = bytes.len() as u64;
+            (self.synced_len, self.flushing) = (self.len, None); // a flush under way was for the old file
             self.entries = kept;
             self.reindex();
         }
@@ -316,7 +391,8 @@ impl Store {
     }
 
     /// Writes `data` at `root/path` only after keeping what is on disk now (as `Replaced`, unless
-    /// it is this path's newest version) and the new version (as `kind`), both synced to disk.
+    /// it is this path's newest version) and the new version (as `kind`). What gets overwritten is on
+    /// disk in the history first; the new version is flushed soon after (the anchor has it too).
     /// Nothing is written unless both are kept.
     /// A symlink record (see `fsops::link_payload`) becomes a symlink, if its target is safe.
     pub fn keep_and_write(&mut self, root: &Path, unit: &str, path: &str, data: Option<&[u8]>, kind: Kind, origin: &str) -> io::Result<Option<Stamp>> {
@@ -330,12 +406,14 @@ impl Store {
         // a file there that can't be read is an error: it would be overwritten without a copy
         if let Some(d) = fsops::read(root, path)? {
             let newest = self.by_key.get(&(unit.to_string(), path.to_string())).and_then(|v| v.last());
-            if newest.map(|&i| self.entries[i].hash) != Some(hash_of(Some(&d))) {
+            let old = hash_of(Some(&d));
+            // recorded, but is it really kept? A power cut or a failing disk may have torn it
+            if newest.map(|&i| self.entries[i].hash) != Some(old) || !self.sizes.contains_key(&old) || self.get(&old).is_err() {
                 self.put(unit, path, Some(&d), Kind::Replaced, "")?;
             }
+            self.settle(&old)?;
         }
         self.put(unit, path, data, kind, origin)?;
-        self.journal()?.sync_data()?;
         match link {
             Some(t) => fsops::write_link(root, path, t),
             None => fsops::write(root, path, data),

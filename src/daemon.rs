@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 const TICK: Duration = Duration::from_millis(250);
-const VERIFY: Duration = Duration::from_secs(30); // full walk even with a watcher (FSEvents can drop)
+const VERIFY: Duration = Duration::from_secs(30); // full walk even with a watcher (FSEvents can drop), one worktree at a time
 const POLL: Duration = Duration::from_secs(1); // plan B without a watcher
 const SAVE: Duration = Duration::from_secs(2);
 const TIME_SYNC: Duration = Duration::from_secs(30);
@@ -184,6 +184,9 @@ struct GitWt {
     common: PathBuf,
     repo: String,
     branch: Option<String>, // None = detached HEAD: not synced in v1
+    refs: git::RefCache,
+    later: Vec<String>, // paths to look at once git is done with the files
+    waiting: Option<Instant>, // since when there are some
 }
 
 /// A unit of sync: a git worktree, or a drive (any folder, matched across machines by label).
@@ -262,6 +265,7 @@ struct D {
     cache: Cache,
     outstanding: HashMap<Key, u64>,
     needs_resync: HashSet<String>,
+    whole: HashSet<String>, // branches left behind that nobody changed since: coming back needs no resync
     ref_sha: HashMap<String, String>,
     out: Option<Sender<Msg>>,
     caught: bool,
@@ -279,6 +283,7 @@ struct D {
     atx: Option<Sender<anchor::In>>,
     dirty: bool,
     rescan: bool,
+    next_verify: usize, // the worktree the periodic check walked last
     warned: HashSet<String>,
     paused: Vec<Wt>, // drives whose folder is gone or another folder now: back when the same one is
     scope: Option<(config::Scope, bool)>, // from the anchor, when this sandbox joined with a scoped token (+ read-only)
@@ -426,6 +431,7 @@ impl D {
                 log!("{} is gone; no longer syncing it here", r.root.display());
             }
             self.repos.retain(|r| !gone.contains(&r.id));
+            self.warned.retain(|k| !k.starts_with("dup ")); // a second copy may take its place
             self.wts.retain(|w| w.git().is_none_or(|g| !gone.contains(&g.repo)));
             self.publish_roots();
             self.rebuild_watcher();
@@ -434,6 +440,9 @@ impl D {
             let Ok(entries) = std::fs::read_dir(&dir) else { continue };
             for e in entries.flatten() {
                 let p = e.path();
+                if self.repos.iter().any(|r| r.root == p) {
+                    continue; // the usual case: no need to resolve links every 2 s
+                }
                 if !p.join(".git").is_dir() || e.file_name().to_string_lossy().starts_with('.') {
                     continue;
                 }
@@ -441,11 +450,21 @@ impl D {
                 if self.repos.iter().any(|r| r.root == p) {
                     continue;
                 }
-                if git::repo_id(&p).is_err() {
+                let g = p.join(".git");
+                // the stamps: at the same path there may be another repo later
+                let dup = format!("dup {} {:?} {:?}", p.display(), git::stamp_of(&g.join("HEAD")), git::stamp_of(&g.join("config")));
+                if self.warned.contains(&dup) {
+                    continue;
+                }
+                let unborn = !g.join("reftable").exists() && git::branch(&g).is_some_and(|b| !g.join("refs/heads").join(&b).exists() && git::read_ref(&g, &b).is_none());
+                if unborn || git::repo_id(&p).is_err() {
                     self.log_once(format!("nocommit {}", p.display()), format!("{}: will sync after its first commit", p.display()));
                     continue;
                 }
-                self.add_repo(&p, Some(label.clone()));
+                if let Some(i) = self.add_repo(&p, Some(label.clone())).filter(|&i| self.repos[i].root != p) {
+                    let other = self.repos[i].root.display().to_string();
+                    self.log_once(dup, format!("{}: same repo as {other}, which is the one that syncs", p.display()));
+                }
             }
         }
         self.discover(); // once for every repo added: each watcher rebuild costs
@@ -596,7 +615,9 @@ impl D {
     fn save(&mut self) {
         for wt in &mut self.wts {
             let _ = wt.scanner.save_index();
+            wt.scanner.rest();
         }
+        self.store.flush_later();
         if !self.dirty {
             return;
         }
@@ -731,6 +752,9 @@ impl D {
         if self.wts[wi].id().is_none() {
             return;
         }
+        if self.git_busy(wi) {
+            return self.look_later(wi, rels.map_or(vec![String::new()], <[_]>::to_vec));
+        }
         let mut ch = Changes::default();
         let res = match rels {
             None => self.wts[wi].scanner.scan(&mut ch),
@@ -740,8 +764,41 @@ impl D {
             let root = self.wts[wi].root.display().to_string();
             self.log_once(format!("scan {root}"), format!("scan {root}: {e}"));
         }
+        if self.git_busy(wi) {
+            // a checkout started meanwhile: what looks changed may be the other branch. As if never seen
+            let id = self.wts[wi].id().unwrap_or_default();
+            let mut again = ch.dirs;
+            for (rel, h) in ch.files.into_iter().map(|(rel, _)| (rel.clone(), self.r.expected(&(id.clone(), rel)))) {
+                self.wts[wi].scanner.note(&rel, (h != NONE).then(Default::default), h);
+                again.push(rel);
+            }
+            for (rel, data, _) in ch.env {
+                self.wts[wi].scanner.note(&rel, data.is_none().then(Default::default), NONE);
+                again.push(rel);
+            }
+            return self.look_later(wi, again);
+        }
         // what was found before the error is already marked seen: send it now or never
         self.local_changes(wi, ch);
+    }
+
+    /// Is git switching branches, committing or the like in this worktree? It changes the files first and
+    /// HEAD last, so a file of the new branch would pass for a change (or a deletion) in the old one.
+    fn git_busy(&mut self, wi: usize) -> bool {
+        let Unit::Git(g) = &mut self.wts[wi].unit else { return false };
+        let age = |f: &str| std::fs::metadata(g.gitdir.join(f)).and_then(|m| m.modified()).ok()?.elapsed().ok();
+        // a lock left behind by a git that died doesn't count; between the index and HEAD there is a moment too
+        // nor does an index that something rewrites all the time
+        let waited = g.waiting.is_some_and(|t| t.elapsed() > Duration::from_secs(10));
+        let working = !waited && (age("index.lock").is_some_and(|t| t < Duration::from_secs(10)) || age("index").is_some_and(|t| t < Duration::from_millis(100)));
+        working || g.refs.branch(&g.gitdir) != g.branch
+    }
+
+    fn look_later(&mut self, wi: usize, rels: Vec<String>) {
+        if let Unit::Git(g) = &mut self.wts[wi].unit {
+            g.later.extend(rels);
+            g.waiting.get_or_insert_with(Instant::now);
+        }
     }
 
     fn full_scan(&mut self) {
@@ -801,7 +858,7 @@ impl D {
         let common = git::common_dir(root).ok()?;
         let branch = git::branch(&gitdir);
         log!("watching {} ({})", root.display(), branch.as_deref().unwrap_or("detached HEAD, paused"));
-        Some(self.add_unit(Wt { root: root.into(), unit: Unit::Git(GitWt { gitdir, common, repo: repo.into(), branch }), scanner: Scanner::new(root) }))
+        Some(self.add_unit(Wt { root: root.into(), unit: Unit::Git(GitWt { gitdir, common, repo: repo.into(), branch, refs: git::RefCache::default(), later: vec![], waiting: None }), scanner: Scanner::new(root) }))
     }
 
     fn add_unit(&mut self, mut wt: Wt) -> usize {
@@ -845,24 +902,52 @@ impl D {
         }
         self.discover();
         for wi in 0..self.wts.len() {
-            let Some(g) = self.wts[wi].git() else { continue };
-            let b = git::branch(&g.gitdir);
+            let Unit::Git(g) = &mut self.wts[wi].unit else { continue };
+            let b = g.refs.branch(&g.gitdir);
             if b != g.branch {
-                // ponytail: one tick of grace for a checkout to settle; watch index.lock if checkouts race scans.
                 log!("{}: branch is now {}", self.wts[wi].root.display(), b.as_deref().unwrap_or("detached (paused)"));
                 let root = self.wts[wi].root.clone();
+                let left = self.wts[wi].id().filter(|id| !self.needs_resync.contains(id));
                 if let Unit::Git(g) = &mut self.wts[wi].unit {
-                    g.branch = b;
+                    (g.branch, g.later, g.waiting) = (b, vec![], None);
                 }
-                self.wts[wi].scanner = Scanner::new(&root);
+                let mut scanner = Scanner::new(&root);
+                self.whole.extend(left);
+                let mut known = false;
                 if let Some(id) = self.wts[wi].id() {
-                    if !self.r.confirmed.keys().any(|k| k.0 == id) {
+                    known = self.r.confirmed.keys().any(|k| k.0 == id);
+                    // the saved index may be from before the last thing sent about a file: read it again
+                    let stale = |rel: &String, h: &Hash| {
+                        let k = (id.clone(), rel.clone());
+                        self.r.confirmed.contains_key(&k) && self.r.expected(&k) != *h
+                    };
+                    let stale: Vec<String> = scanner.files.iter().filter(|(rel, (_, h))| stale(rel, h)).map(|(r, _)| r.clone()).collect();
+                    stale.iter().for_each(|r| scanner.forget(r));
+                    if !self.whole.contains(&id) {
                         self.needs_resync.insert(id);
                     }
                 }
+                self.wts[wi].scanner = scanner;
                 self.publish_roots();
                 self.resync_pending();
+                if known {
+                    // events from before this tick went to the old branch, or nowhere. A branch that is new here
+                    // waits for what the others have, or files they deleted would come back as new
+                    self.scan_wt(wi, None);
+                }
                 continue;
+            }
+            if self.git_busy(wi) {
+                continue;
+            }
+            if let Unit::Git(g) = &mut self.wts[wi].unit {
+                let later = std::mem::take(&mut g.later);
+                if !later.is_empty() {
+                    self.scan_wt(wi, Some(&later));
+                }
+            }
+            if let Unit::Git(g) = &mut self.wts[wi].unit {
+                g.waiting = g.waiting.filter(|_| !g.later.is_empty());
             }
             self.check_ref(wi);
         }
@@ -875,7 +960,8 @@ impl D {
         if self.held.iter().any(|h| h.wt == id && h.path == REF) {
             return; // a branch move waits for approval: ours is not a new commit on top of it
         }
-        let Some(tip) = git::read_ref(&common, &branch) else { return };
+        let Unit::Git(g) = &mut self.wts[wi].unit else { return };
+        let Some(tip) = g.refs.tip(&common, &branch) else { return };
         let h = ref_hash(&tip);
         if h == self.r.expected(&(id.clone(), REF.into())) {
             return;
@@ -946,6 +1032,17 @@ impl D {
 
     // ---------- incoming ----------
 
+    /// A change to a branch that isn't checked out here: ours, now confirmed, or one to ask for on the way back.
+    fn elsewhere(&mut self, op: &Op) {
+        let k = (op.wt.clone(), op.path.clone());
+        if self.r.is_waiting(&k, op.new) {
+            self.r.applied(op, op.new, Data::Omitted);
+        } else if self.r.confirmed.get(&k) != Some(&op.new) {
+            self.whole.remove(&op.wt);
+        }
+        self.bump(op.seq);
+    }
+
     fn bump(&mut self, seq: u64) {
         self.r.last_seq = self.r.last_seq.max(seq);
     }
@@ -971,7 +1068,7 @@ impl D {
     }
 
     fn on_file_op(&mut self, mut op: Op) {
-        let Some(wi) = self.wt_index(&op.wt) else { return self.bump(op.seq) };
+        let Some(wi) = self.wt_index(&op.wt) else { return self.elsewhere(&op) };
         if !valid_path(&op.path) || excluded(&op.path) {
             log!("refused remote change to {:?}", op.path);
             return self.bump(op.seq);
@@ -984,6 +1081,12 @@ impl D {
         let root = self.wts[wi].root.clone();
         let disk = read_disk(&root, &op.path);
         let dh = hash_of(disk.as_deref());
+        let here = dh != NONE || self.wts[wi].scanner.files.contains_key(&op.path); // not a file this checkout never had
+        if dh != op.new && here && self.r.confirmed.get(&k) == Some(&op.new) && self.wts[wi].git().is_some() {
+            // the answer to a resync, and nothing new: what is on disk was changed here since
+            self.bump(op.seq);
+            return self.scan_wt(wi, Some(&[op.path]));
+        }
         let mut rebuilt = false; // already checked against op.new
         if self.r.needs_content(&op, dh) && op.data.content().is_none() {
             let base = self.cache.map.get(&op.base).map(Vec::as_slice).or(disk.as_deref().filter(|_| dh == op.base));
@@ -1179,7 +1282,7 @@ impl D {
             Some(i) => i,
             None => match self.mirror(&op.wt, &sha, bundle.as_deref()) {
                 Some(i) => i,
-                None => return self.bump(op.seq),
+                None => return self.elsewhere(&op),
             },
         };
         if self.wts[wi].git().is_none() {
@@ -1189,6 +1292,9 @@ impl D {
         let (dh, disk) = self.ref_disk(wi);
         let k = (op.wt.clone(), REF.to_string());
         let before = self.r.confirmed.get(&k).copied();
+        if dh != op.new && before == Some(op.new) {
+            return self.bump(op.seq); // the answer to a resync, and nothing new: the next tick sends the commit made here since
+        }
         let fx = self.r.applied(&op, dh, disk);
         if !self.apply_ref(wi, fx, &op.origin, false) {
             // the branch stays where it was: sending it later as if on top of theirs would rewind everyone
@@ -1847,6 +1953,7 @@ impl D {
                 // keep ours: the next scan sends this machine's version
                 if let Some(wi) = self.wt_index(&h.wt) {
                     self.wts[wi].scanner.forget(&h.path);
+                    self.rescan = true;
                 }
                 continue;
             }
@@ -2051,6 +2158,7 @@ pub fn run() -> io::Result<()> {
         cache: Cache::default(),
         outstanding: HashMap::new(),
         needs_resync: HashSet::new(),
+        whole: HashSet::new(),
         ref_sha: HashMap::new(),
         out: None,
         caught: false,
@@ -2068,6 +2176,7 @@ pub fn run() -> io::Result<()> {
         atx: atx_keep,
         dirty: false,
         rescan: false,
+        next_verify: 0,
         warned: HashSet::new(),
         paused: vec![],
         scope: None,
@@ -2113,9 +2222,13 @@ pub fn run() -> io::Result<()> {
             last_tick = Instant::now();
             d.tick();
         }
-        if d.rescan || last_full.elapsed() >= if d.watcher.is_some() { VERIFY } else { POLL } {
+        if d.rescan || (d.watcher.is_none() && last_full.elapsed() >= POLL) {
             (last_full, d.rescan) = (Instant::now(), false);
             d.full_scan();
+        } else if d.watcher.is_some() && !d.wts.is_empty() && last_full.elapsed() >= VERIFY / d.wts.len() as u32 {
+            last_full = Instant::now();
+            d.next_verify = (d.next_verify + 1) % d.wts.len();
+            d.scan_wt(d.next_verify, None);
         }
         if d.role == "member" && d.out.is_some() && last_time.elapsed() >= TIME_SYNC {
             last_time = Instant::now();

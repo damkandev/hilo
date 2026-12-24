@@ -112,7 +112,7 @@ sequenceDiagram
     A-->>DS: lease: B on server, 120 s
     A-->>DM: lease: B on server, 120 s
     MA->>DM: PreToolUse: Edit app.ts
-    DM-->>MA: blocked: agent B on server has app.ts, for 2 min
+    DM-->>MA: allowed, with a warning: agent B on server has app.ts, for 2 min
 ```
 
 The local daemon grants a free file at once and tells the anchor; the anchor has the last word and
@@ -171,4 +171,5 @@ cryptography: `snow`, `x25519-dalek`, `chacha20poly1305`, `sha2` and `hkdf`. See
 | `net.rs` · `noise.rs` · `wire.rs` · `crypto.rs` | connections and proxies, the Noise channel, framing |
 | `vault.rs` · `secret.rs` | the `.env` vault, the Keychain and `~/.hilo/secrets` |
 | `lease.rs` · `hooks.rs` · `mcp.rs` · `grep.rs` | leases, Claude Code hooks, the MCP server and its file tools, `hilo grep` |
+| `shell.rs` | what a Bash command may open, so the hook blocks reads of secrets and not text that names them. A barrier against accidents, not a sandbox |
 | `setup.rs` · `install.rs` · `tui.rs` | the wizard, background services, the terminal UI |

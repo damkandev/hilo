@@ -1,6 +1,7 @@
 //! Everything git, through the system `git` binary. Paths always go after `--` or via stdin.
 #![forbid(unsafe_code)]
 use crate::crypto::{hex, random, sha256};
+use crate::fsops::Stamp;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -234,6 +235,51 @@ pub fn read_ref(common: &Path, branch: &str) -> Option<String> {
         let (sha, r) = l.split_once(' ')?;
         (r == name && valid_sha(sha)).then(|| sha.to_string())
     })
+}
+
+/// What `branch` and `read_ref` said last time, kept while the files they read are the same ones.
+/// Git replaces them (lock file + rename), so every update has a new inode or mtime.
+/// Only good answers from settled files are kept: anything else is read again on the next tick.
+#[derive(Default)]
+pub struct RefCache {
+    head: Option<(Stamp, String)>,
+    tip: Option<(String, PathBuf, Stamp, String)>,
+}
+
+pub fn stamp_of(p: &Path) -> Option<Stamp> {
+    std::fs::metadata(p).ok().map(|m| crate::fsops::stamp(&m))
+}
+
+/// Old enough that a new version can't have the same mtime (2 s steps on FAT, and no inode on Windows).
+fn settled(p: &Path) -> bool {
+    std::fs::metadata(p).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() >= 3))
+}
+
+impl RefCache {
+    pub fn branch(&mut self, gitdir: &Path) -> Option<String> {
+        let p = gitdir.join("HEAD");
+        let st = stamp_of(&p)?;
+        if let Some((_, b)) = self.head.as_ref().filter(|h| h.0 == st) {
+            return Some(b.clone());
+        }
+        let b = branch(gitdir)?;
+        self.head = settled(&p).then(|| (st, b.clone()));
+        Some(b)
+    }
+    pub fn tip(&mut self, common: &Path, branch: &str) -> Option<String> {
+        let loose = common.join("refs/heads").join(branch);
+        let (p, st) = match stamp_of(&loose) {
+            Some(st) => (loose, st), // it wins: packed-refs only matters without one
+            None => (common.join("packed-refs"), stamp_of(&common.join("packed-refs"))?),
+        };
+        if let Some(t) = self.tip.as_ref().filter(|t| t.0 == branch && t.1 == p && t.2 == st) {
+            return Some(t.3.clone());
+        }
+        std::fs::File::open(&p).ok()?; // unreadable right now: `read_ref` would fall back to an older packed tip
+        let tip = read_ref(common, branch)?;
+        self.tip = settled(&p).then(|| (branch.into(), p, st, tip.clone()));
+        Some(tip)
+    }
 }
 
 pub fn has_commit(root: &Path, sha: &str) -> bool {

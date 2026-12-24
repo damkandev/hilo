@@ -117,7 +117,7 @@ hilo token create --path ~/notes/clients --expires 7d --read-only   # one folder
 | --- | --- |
 | **Every write, everywhere** | A file an agent writes appears on your other machines in milliseconds, in repos and drives alike. |
 | **Nothing is lost** | If two machines change the same file at once, one wins and the other's version is kept: on a `hilo/conflict/<branch>/<date>` branch in a repo, in hilo's history in a drive. The agent that lost is told where its version is. |
-| **Agents hear about it first** | Before an agent edits a file another agent is editing, Claude Code blocks the edit and tells it who has the file, where, and for how long. |
+| **Agents hear about it first** | Before an agent edits a file another agent is editing, it is told who has the file, where, and for how long. It is a warning: the edit is never blocked. |
 | **Branches and commits** | Commits travel with the files, branches move on every machine, and a new worktree on one machine appears on the others. |
 | **New repos on their own** | `git init` a repo in a linked folder, make the first commit, and it shows up on the other machine with its history and uncommitted files. |
 | **Agents without hooks or a disk** | `hilo mcp` gives any agent `read`, `write`, `list` and `search` on the synced folders, and nothing outside them. A `write` takes the lease and syncs at once. |

@@ -11,6 +11,7 @@ use crate::wire::{Rd, W};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 #[derive(Default, Debug, PartialEq)]
 pub struct Changes {
@@ -26,6 +27,7 @@ pub struct Scanner {
     pub root: PathBuf,
     ignore: Option<Ignore>,
     ignored: HashMap<String, bool>,
+    asked: Option<Instant>, // when `ignore` last answered
     pub files: HashMap<String, (Stamp, Hash)>,
     env: HashMap<String, Stamp>,
     gitignores: HashMap<String, Stamp>,
@@ -52,6 +54,7 @@ impl Scanner {
             root: root.into(),
             ignore: None,
             ignored: HashMap::new(),
+            asked: None,
             files: HashMap::new(),
             env: HashMap::new(),
             gitignores: HashMap::new(),
@@ -154,8 +157,17 @@ impl Scanner {
             self.ignore = None; // restart next time
         }
         let v = v?;
+        self.asked = Some(Instant::now());
         self.ignored.insert(rel.into(), v);
         Ok(v)
+    }
+
+    /// Ends the `git check-ignore` process of a worktree nobody touches (its answers stay); the next
+    /// new path starts another.
+    pub fn rest(&mut self) {
+        if self.ignore.is_some() && self.asked.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+            self.ignore = None;
+        }
     }
 
     fn warn(&mut self, rel: &str, why: &str) {
@@ -432,7 +444,7 @@ mod tests {
     fn symlinks_sync_as_records() {
         use std::os::unix::fs::symlink;
         let d = crate::git::tests::temp_repo();
-        let mut s = Scanner { root: d.clone(), ignore: None, ignored: HashMap::new(), files: HashMap::new(), env: HashMap::new(), gitignores: HashMap::new(), warned: HashSet::new(), keyed: HashMap::new(), dirty_index: false, drive: None, root_id: None, home: PathBuf::from("/nonexistent") };
+        let mut s = Scanner { root: d.clone(), ignore: None, ignored: HashMap::new(), asked: None, files: HashMap::new(), env: HashMap::new(), gitignores: HashMap::new(), warned: HashSet::new(), keyed: HashMap::new(), dirty_index: false, drive: None, root_id: None, home: PathBuf::from("/nonexistent") };
         scan(&mut s).unwrap();
         std::fs::create_dir(d.join("dir")).unwrap();
         std::fs::write(d.join("dir/x"), "x").unwrap();
@@ -461,7 +473,7 @@ mod tests {
     fn scan_sees_changes_and_respects_ignores() {
         let d = crate::git::tests::temp_repo();
         std::fs::write(d.join(".gitignore"), "node_modules/\n*.log\n.env*\n").unwrap();
-        let mut s = Scanner { root: d.clone(), ignore: None, ignored: HashMap::new(), files: HashMap::new(), env: HashMap::new(), gitignores: HashMap::new(), warned: HashSet::new(), keyed: HashMap::new(), dirty_index: false, drive: None, root_id: None, home: PathBuf::from("/nonexistent") };
+        let mut s = Scanner { root: d.clone(), ignore: None, ignored: HashMap::new(), asked: None, files: HashMap::new(), env: HashMap::new(), gitignores: HashMap::new(), warned: HashSet::new(), keyed: HashMap::new(), dirty_index: false, drive: None, root_id: None, home: PathBuf::from("/nonexistent") };
         let mut first: Vec<String> = scan(&mut s).unwrap().files.into_iter().map(|c| c.0).collect();
         first.sort();
         assert_eq!(first, [".gitignore", "a.txt"]);
